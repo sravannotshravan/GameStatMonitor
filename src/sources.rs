@@ -285,6 +285,8 @@ pub struct PmState {
     pub present_mode: String,
     pub frames: VecDeque<Frame>,
     pub frame_types: Vec<String>,
+    /// Every frame since a benchmark started; `None` when no benchmark is running.
+    pub record: Option<Vec<Frame>>,
 }
 
 pub struct PresentMon {
@@ -416,6 +418,11 @@ fn run_one(
                 s.frame_types.push(t);
             }
         }
+        if let Some(r) = s.record.as_mut() {
+            if r.len() < 2_000_000 {
+                r.push(f.clone());
+            }
+        }
         s.frames.push_back(f);
         // Keep just enough for the 10 s lows window.
         let cutoff = Instant::now() - Duration::from_secs(11);
@@ -465,6 +472,11 @@ pub struct FgSplit {
 pub fn fg_split(frames: &VecDeque<Frame>, window: Duration) -> Option<FgSplit> {
     let now = Instant::now();
     let recent: Vec<&Frame> = frames.iter().rev().take_while(|f| now - f.at < window).collect();
+    split_frames(&recent)
+}
+
+/// The same split over any set of frames (a whole benchmark run, for example).
+pub fn split_frames(recent: &[&Frame]) -> Option<FgSplit> {
     if recent.len() < 30 {
         return None;
     }

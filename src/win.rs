@@ -83,10 +83,92 @@ pub fn monitors() -> Vec<Monitor> {
     list
 }
 
-/// The second screen (the laptop panel): the first non-primary monitor. `None` on a single
-/// screen, so the monitor never covers the game.
+/// The screen for the dashboard: the one picked in the settings if it is still connected and
+/// is not the main screen, else the first non-primary screen (a laptop panel, or a phone or
+/// tablet used as a display). `None` on a single screen, so the dashboard never covers the game.
 pub fn target_monitor() -> Option<Monitor> {
-    monitors().into_iter().find(|m| !m.primary)
+    let list = monitors();
+    let pref = crate::settings::Settings::load().dash_screen;
+    if let Some(m) = pref.parse::<usize>().ok().and_then(|i| list.get(i)).filter(|m| !m.primary) {
+        return Some(m.clone());
+    }
+    list.into_iter().find(|m| !m.primary)
+}
+
+/// Developer switch (environment variable GSM_DEV_ANY_SCREEN=1): run the dashboard in a
+/// window even on a single screen, for testing.
+pub fn dev_any_screen() -> bool {
+    std::env::var_os("GSM_DEV_ANY_SCREEN").is_some_and(|v| v == "1")
+}
+
+/// The monitor a window is on (mostly).
+pub fn monitor_of(hwnd: HWND) -> Option<Monitor> {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if hmon.is_null() || GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return None;
+        }
+        let (mut dx, mut dy) = (96u32, 96u32);
+        GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        Some(Monitor { rect: mi.rcMonitor.into(), primary: mi.dwFlags & MONITORINFOF_PRIMARY != 0, dpi: dx.max(96) })
+    }
+}
+
+/// Make an overlay window a bare click-through popup: no caption, frame, border or rounded
+/// corners, never takes focus, not in Alt+Tab. Cheap to call often; it acts only on change.
+pub fn fix_overlay_style(hwnd: HWND) {
+    unsafe {
+        let st = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let frame = (WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX) as isize;
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let want_ex = ex | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT) as isize;
+        if st & frame == 0 && ex == want_ex {
+            return;
+        }
+        SetWindowLongPtrW(hwnd, GWL_STYLE, (st & !frame) | WS_POPUP as isize);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want_ex);
+        // Windows 11 draws a thin border and rounds the corners of top-level windows.
+        let none: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR as u32, &none as *const _ as *const c_void, 4);
+        let square: i32 = 1; // DWMWCP_DONOTROUND
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &square as *const _ as *const c_void, 4);
+        SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
+/// Clip a window to its client area, hiding the 1-pixel frame strip Windows keeps (and
+/// paints) above a borderless window's content.
+pub fn clip_to_client(hwnd: HWND) {
+    let (Some(w), Some(c)) = (window_rect(hwnd), client_rect_screen(hwnd)) else { return };
+    unsafe {
+        let rgn = CreateRectRgn(c.left - w.left, c.top - w.top, c.right - w.left, c.bottom - w.top);
+        if SetWindowRgn(hwnd, rgn, 1) == 0 {
+            DeleteObject(rgn as _);
+        }
+    }
+}
+
+/// Choose whether screen capture (recordings, screenshots, OBS) sees a window.
+pub fn set_capture_visible(hwnd: HWND, visible: bool) {
+    unsafe {
+        SetWindowDisplayAffinity(hwnd, if visible { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE });
+    }
+}
+
+/// Move an overlay (keeping its size) above other windows, or hide it.
+pub fn show_overlay(hwnd: HWND, at: Option<(i32, i32)>) {
+    unsafe {
+        match at {
+            Some((x, y)) => {
+                SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            None => {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
 }
 
 /// Keep this process out of the game's way: low scheduling priority plus Windows "efficiency
@@ -148,6 +230,19 @@ pub fn window_rect(hwnd: HWND) -> Option<Rect> {
     unsafe {
         let mut r: RECT = std::mem::zeroed();
         (GetWindowRect(hwnd, &mut r) != 0).then(|| r.into())
+    }
+}
+
+/// A window's client area (no title bar or borders) in screen coordinates.
+pub fn client_rect_screen(hwnd: HWND) -> Option<Rect> {
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        if GetClientRect(hwnd, &mut r) == 0 {
+            return None;
+        }
+        let mut p = POINT { x: 0, y: 0 };
+        ClientToScreen(hwnd, &mut p);
+        Some(Rect { left: p.x, top: p.y, right: p.x + r.right, bottom: p.y + r.bottom })
     }
 }
 

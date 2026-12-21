@@ -165,7 +165,44 @@ pub struct Features {
     pub reflex: bool,
     /// A mod that unlocks DLSS Multi Frame Generation on cards without it (e.g. RenoDX MFG Unlock).
     pub mfg_unlock: bool,
+    /// A kernel anti-cheat ships with the game (found by its files in or above the install folder).
+    pub anticheat: Option<&'static str>,
     pub scanned: bool,
+}
+
+/// Anti-cheat names by a file or folder name they ship with.
+const ANTICHEATS: [(&str, &str); 9] = [
+    ("easyanticheat", "Easy Anti-Cheat"),
+    ("battleye", "BattlEye"),
+    ("eaanticheat", "EA Javelin"),
+    ("start_protected_game", "Easy Anti-Cheat"),
+    ("gameguard", "nProtect GameGuard"),
+    ("xigncode", "XIGNCODE3"),
+    ("equ8", "EQU8"),
+    ("mhyprot", "mhyprot"),
+    ("vgc", "Riot Vanguard"),
+];
+
+/// Look for anti-cheat files in the exe's folder and up to three folders above it.
+fn anticheat(dir: &std::path::Path) -> Option<&'static str> {
+    if dir.to_string_lossy().to_lowercase().contains("riot games") {
+        return Some("Riot Vanguard");
+    }
+    let mut d = Some(dir);
+    for _ in 0..4 {
+        let here = d?;
+        if let Ok(rd) = std::fs::read_dir(here) {
+            for e in rd.flatten().take(500) {
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                let stem = n.split('.').next().unwrap_or("");
+                if let Some((_, name)) = ANTICHEATS.iter().find(|(k, _)| if *k == "vgc" { stem == "vgc" } else { n.contains(k) }) {
+                    return Some(name);
+                }
+            }
+        }
+        d = here.parent();
+    }
+    None
 }
 
 /// Everything here comes from files on disk: the exe's import table and the DLLs in the
@@ -182,7 +219,7 @@ pub fn scan(exe: &std::path::Path) -> Features {
     let has = |n: &str| dlls.iter().any(|m| m == n);
     let has_like = |n: &str| dlls.iter().any(|m| m.contains(n));
     let local = |n: &str| dir.join(n).is_file();
-    let mut f = Features { scanned: true, ..Default::default() };
+    let mut f = Features { scanned: true, anticheat: anticheat(&dir), ..Default::default() };
 
     let dxvk = has("dxvk_config.dll") || ((local("d3d9.dll") || local("d3d11.dll") || local("dxgi.dll") || local("d3d8.dll")) && !has("reshade64.dll"));
     f.api = if imp("d3d12.dll") && (has("vkd3d-proton.dll") || local("d3d12.dll")) {

@@ -12,6 +12,8 @@ use crate::layout::{Layout, Pane};
 use crate::sources::{self, GpuSample, PresentMon};
 use crate::win;
 
+mod studio;
+
 pub const TITLE: &str = "Game Stat Monitor";
 
 const BG: Color32 = Color32::from_rgb(8, 10, 13);
@@ -109,10 +111,11 @@ pub struct App {
     editing: bool,
     dragging: Option<Pane>,
     close_now: bool,
+    studio: studio::Studio,
 }
 
 impl App {
-    fn new(fixed_pid: Option<u32>) -> Self {
+    fn new(fixed_pid: Option<u32>, ctx: &egui::Context) -> Self {
         let sys = System::new_with_specifics(
             RefreshKind::nothing().with_cpu(CpuRefreshKind::everything()).with_memory(MemoryRefreshKind::everything()),
         )
@@ -154,6 +157,7 @@ impl App {
             editing: false,
             dragging: None,
             close_now: false,
+            studio: studio::Studio::new(ctx),
         }
     }
 
@@ -175,6 +179,7 @@ impl App {
                     win::place_window(hwnd, m.rect);
                 }
             }
+            None if win::dev_any_screen() => {}
             // Second screen unplugged: close rather than land on top of the game.
             None => self.close_now = true,
         }
@@ -335,7 +340,7 @@ impl App {
     }
 }
 
-pub fn run(fixed_pid: Option<u32>) {
+pub fn run(fixed_pid: Option<u32>, open_settings: Option<String>) {
     let mon = win::target_monitor();
     let (pos, size) = match &mon {
         Some(m) => {
@@ -351,7 +356,9 @@ pub fn run(fixed_pid: Option<u32>) {
             .with_position(pos)
             .with_inner_size(size)
             .with_active(false)
-            .with_resizable(false),
+            .with_resizable(false)
+            // Lets the overlay windows be see-through; the dashboard paints its own background.
+            .with_transparent(true),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -365,14 +372,18 @@ pub fn run(fixed_pid: Option<u32>) {
             v.extreme_bg_color = BG;
             v.window_stroke = Stroke::new(1.0, EDGE);
             cc.egui_ctx.set_visuals(v);
-            Ok(Box::new(App::new(fixed_pid)))
+            let mut app = App::new(fixed_pid, &cc.egui_ctx);
+            if let Some(tab) = &open_settings {
+                app.studio.open_tab(tab);
+            }
+            Ok(Box::new(app))
         }),
     );
 }
 
 impl eframe::App for App {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
-        BG.to_normalized_gamma_f32()
+        [0.0; 4] // overlays are transparent; the dashboard fills its own background
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -384,10 +395,12 @@ impl eframe::App for App {
         }
         if self.last_sample.elapsed() >= Duration::from_millis(250) {
             let rtss = sources::read_rtss();
+            self.studio_before_game_check();
             self.update_game(&ctx, rtss.as_deref());
             self.sample(rtss.as_deref());
+            self.bench_sample();
         }
-        ctx.request_repaint_after(Duration::from_millis(if self.editing { 16 } else { 250 }));
+        ctx.request_repaint_after(Duration::from_millis(if self.editing || self.studio.busy() { 16 } else { 250 }));
 
         let mut preview_rect: Option<Rect> = None;
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG)).show(ui, |ui| {
@@ -456,13 +469,14 @@ impl eframe::App for App {
 
         // Preview thumbnail: only while its pane is shown and nothing is drawn over it.
         match preview_rect {
-            Some(r) if !self.editing => self.update_thumb(&ctx, r),
+            Some(r) if !self.editing && !self.studio.busy() => self.update_thumb(&ctx, r),
             _ => self.thumb = None,
         }
 
         if self.editing {
             self.layout_window(&ctx);
         }
+        self.studio_tick(&ctx);
     }
 }
 
@@ -792,7 +806,27 @@ impl App {
             self.editing = !self.editing;
             self.dragging = None;
         }
-        let clock = mono(p, pos2(lay.left() - u * 2.0, mid), Align2::RIGHT_CENTER, local_time(), u * 3.6, TEXT);
+        let set = lay.translate(vec2(-(lay.width() + u), 0.0));
+        if button(ui, p, set, "settings-btn", "Settings", self.studio.open, u) {
+            self.studio.open = !self.studio.open;
+        }
+        let rec = set.translate(vec2(-(set.width() + u), 0.0));
+        let rec_label = match self.studio.recording() {
+            Some(t) => format!("Stop {:02}:{:02}", t as u32 / 60, t as u32 % 60),
+            None => "Record".into(),
+        };
+        if button(ui, p, rec, "rec-btn", &rec_label, self.studio.recording().is_some(), u) {
+            self.rec_button();
+        }
+        let bench = rec.translate(vec2(-(rec.width() + u), 0.0));
+        let bench_label = match self.studio.benchmarking() {
+            Some(t) => format!("Stop {:.0}s", t),
+            None => "Benchmark".into(),
+        };
+        if button(ui, p, bench, "bench-btn", &bench_label, self.studio.benchmarking().is_some(), u) {
+            self.bench_toggle();
+        }
+        let clock = mono(p, pos2(bench.left() - u * 2.0, mid), Align2::RIGHT_CENTER, local_time(), u * 3.6, TEXT);
 
         let sx = clock.left() - u * 2.0;
         let pw = win::power();

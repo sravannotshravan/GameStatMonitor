@@ -1,7 +1,14 @@
 #![windows_subsystem = "windows"]
 
+mod audio;
+mod bench;
+mod controller;
 mod game;
+mod hotkeys;
 mod layout;
+mod overlay;
+mod recorder;
+mod settings;
 mod sources;
 mod ui;
 mod watcher;
@@ -16,7 +23,7 @@ fn main() {
     }
     win::set_dpi_aware();
     win::low_impact(false);
-    if win::target_monitor().is_none() {
+    if win::target_monitor().is_none() && !win::dev_any_screen() {
         return; // single screen: never cover the game
     }
     if !win::single_instance("Local\\GameStatMonitorWindow") {
@@ -27,5 +34,7 @@ fn main() {
         .position(|a| a == "--pid")
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok());
-    ui::run(pid);
+    // `--settings [tab]` opens the settings page, optionally on a tab ("look", "recording", …).
+    let settings = args.iter().position(|a| a == "--settings").map(|i| args.get(i + 1).cloned().unwrap_or_default());
+    ui::run(pid, settings);
 }
