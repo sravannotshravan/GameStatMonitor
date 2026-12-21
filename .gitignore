@@ -1,0 +1,8 @@
+# Build output
+/target/
+
+# Installed copy and its per-user files (layout, settings, benchmark results)
+/app/
+layout.txt
+settings.txt
+/benchmarks/
