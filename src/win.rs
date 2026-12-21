@@ -705,6 +705,79 @@ pub fn single_instance(name: &str) -> bool {
     }
 }
 
+/// Like `single_instance`, but safe to retry: when another process holds the name, the handle
+/// is closed again so the name frees up once that process exits.
+pub fn try_lock(name: &str) -> bool {
+    unsafe {
+        let n = wide(name);
+        let h = windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 1, n.as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(h);
+            return false;
+        }
+        true
+    }
+}
+
+/// Whether some process holds the named mutex (for example the dashboard's).
+pub fn mutex_exists(name: &str) -> bool {
+    unsafe {
+        let n = wide(name);
+        let h = windows_sys::Win32::System::Threading::OpenMutexW(SYNCHRONIZE, 0, n.as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        CloseHandle(h);
+        true
+    }
+}
+
+/// An outbound named pipe that FFmpeg reads as an input.
+pub struct Pipe(HANDLE);
+unsafe impl Send for Pipe {}
+
+impl Pipe {
+    pub fn create(name: &str, buffer: u32) -> Option<Pipe> {
+        use windows_sys::Win32::System::Pipes::*;
+        let n = wide(name);
+        let h = unsafe { CreateNamedPipeW(n.as_ptr(), PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, buffer, 0, 0, std::ptr::null()) };
+        (h != INVALID_HANDLE_VALUE).then_some(Pipe(h))
+    }
+    /// Wait until the reader opens the pipe.
+    pub fn connect(&self) {
+        unsafe { windows_sys::Win32::System::Pipes::ConnectNamedPipe(self.0, std::ptr::null_mut()) };
+    }
+    /// False once the reader has closed the pipe.
+    pub fn write(&self, mut bytes: &[u8]) -> bool {
+        while !bytes.is_empty() {
+            let mut done = 0u32;
+            let n = bytes.len().min(1 << 20) as u32;
+            if unsafe { WriteFile(self.0, bytes.as_ptr(), n, &mut done, std::ptr::null_mut()) } == 0 || done == 0 {
+                return false;
+            }
+            bytes = &bytes[done as usize..];
+        }
+        true
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Ask a process's main window to close (WM_CLOSE), so it can finish what it is writing.
+pub fn request_close(pid: u32) -> bool {
+    match main_window(pid) {
+        Some(h) => unsafe { PostMessageW(h, WM_CLOSE, 0, 0) != 0 },
+        None => false,
+    }
+}
+
 /// Tie a child process (PresentMon) to this one: when we exit, even by being killed, Windows
 /// closes our job handle and ends the child with it, so no PresentMon is left running.
 pub fn tie_child_to_us(child: &std::process::Child) {

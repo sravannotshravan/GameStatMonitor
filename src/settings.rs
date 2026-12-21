@@ -188,7 +188,8 @@ pub const FPS_CHOICES: [u32; 4] = [30, 60, 120, 144];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
-    // In-game stats overlay
+    // Stats overlay. Drawn into recordings (rec_stats) after the session; `ov_enabled` also
+    // shows it live on the game screen.
     pub ov_enabled: bool,
     pub ov_anchor: Anchor,
     pub ov_dx: f32,
@@ -252,7 +253,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            ov_enabled: true,
+            ov_enabled: false,
             ov_anchor: Anchor::TopLeft,
             ov_dx: 12.0,
             ov_dy: 12.0,
@@ -288,7 +289,7 @@ impl Default for Settings {
             rec_audio: true,
             rec_ask: false,
             rec_stats: true,
-            rec_pad: false,
+            rec_pad: true,
             dash_screen: "auto".into(),
         }
     }

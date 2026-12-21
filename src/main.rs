@@ -3,6 +3,7 @@
 mod audio;
 mod bench;
 mod controller;
+mod export;
 mod game;
 mod hotkeys;
 mod layout;
@@ -10,12 +11,18 @@ mod overlay;
 mod recorder;
 mod settings;
 mod sources;
+mod telemetry;
 mod ui;
+mod vrender;
 mod watcher;
 mod win;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(raw) = args.iter().position(|a| a == "--export").and_then(|i| args.get(i + 1)) {
+        export::run(raw.into());
+        return;
+    }
     if args.iter().any(|a| a == "--watch") {
         win::low_impact(true);
         watcher::run();

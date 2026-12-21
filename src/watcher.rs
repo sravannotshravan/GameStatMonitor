@@ -7,6 +7,20 @@ use std::time::Duration;
 
 use crate::{game, sources, win};
 
+/// Ask the dashboard to close so it can finish a recording, then make sure it is gone.
+fn close(c: &mut Child) {
+    if win::request_close(c.id()) {
+        for _ in 0..60 {
+            if let Ok(Some(_)) = c.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
 pub fn run() {
     if !win::single_instance("Local\\GameStatMonitorWatcher") {
         return;
@@ -24,8 +38,7 @@ pub fn run() {
             let game_alive = win::process_alive(*pid);
             if !dual {
                 // Down to one screen: close the monitor, and reopen it if the screen returns.
-                let _ = c.kill();
-                let _ = c.wait();
+                close(c);
                 child = None;
                 continue;
             }
@@ -38,8 +51,7 @@ pub fn run() {
                     child = None;
                 }
                 _ if !game_alive => {
-                    let _ = c.kill();
-                    let _ = c.wait();
+                    close(c);
                     child = None;
                 }
                 _ => {}

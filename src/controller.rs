@@ -52,7 +52,7 @@ impl Pad {
     pub fn stick(x: i16, y: i16) -> (f32, f32) {
         ((x as f32 / 32767.0).clamp(-1.0, 1.0), (y as f32 / 32767.0).clamp(-1.0, 1.0))
     }
-    fn active(&self) -> bool {
+    pub fn active(&self) -> bool {
         let moved = |x: i16, y: i16| (x as i32).abs() > DEADZONE || (y as i32).abs() > DEADZONE;
         self.buttons != 0 || self.lt > 30 || self.rt > 30 || moved(self.lx, self.ly) || moved(self.rx, self.ry)
     }

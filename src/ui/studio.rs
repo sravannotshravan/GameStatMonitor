@@ -13,6 +13,8 @@ use eframe::egui::{self, vec2, Color32, RichText, Vec2};
 
 use super::{App, C_FPS, DIM, GOOD};
 use crate::bench::{self, Summary};
+use crate::export;
+use crate::telemetry;
 use crate::controller::{self, Pad};
 use crate::hotkeys::{Action, Hotkeys};
 use crate::overlay::{self, Stats};
@@ -102,7 +104,13 @@ pub struct Studio {
     history: Vec<Summary>,
     history_for: String,
     rec: Option<Recorder>,
+    logger: Option<telemetry::Logger>,
+    /// The running recording gets overlays added afterwards (its file is in Raw).
+    rec_raw: Option<std::path::PathBuf>,
+    logging_pad: bool,
     rec_dialog: bool,
+    recordings: (Instant, Vec<(std::path::PathBuf, String)>),
+    preview_size: Vec2,
     toast: Option<(String, Instant)>,
     error: Option<String>,
     stats_win: OvWin,
@@ -137,7 +145,12 @@ impl Studio {
             history: Vec::new(),
             history_for: String::new(),
             rec: None,
+            logger: None,
+            rec_raw: None,
+            logging_pad: false,
             rec_dialog: false,
+            recordings: (Instant::now() - Duration::from_secs(60), Vec::new()),
+            preview_size: vec2(100.0, 10.0),
             toast: None,
             error: None,
             stats_win: OvWin::default(),
@@ -285,39 +298,26 @@ impl App {
             clock: super::local_time(),
             rec: self.studio.recording(),
             toast: self.studio.toast.as_ref().map(|t| t.0.clone()),
-            preview: self.studio.open,
+            preview: false,
         }
     }
 
     fn overlays(&mut self, ctx: &egui::Context) {
         let s = &self.studio.s;
-        let preview = self.studio.open;
         let game_hwnd = self.game.as_ref().and_then(|g| g.hwnd);
         let blocked = s.block_with_anticheat && self.game.as_ref().is_some_and(|g| g.features.lock().unwrap().anticheat.is_some());
         let in_front = self.game.as_ref().is_some_and(|g| win::foreground_pid() == Some(g.info.pid));
         let recording = self.studio.rec.is_some();
-        let stats_on = (s.ov_enabled || (recording && s.rec_stats)) && !blocked;
-        let pad_on = (s.pad_enabled || (recording && s.rec_pad)) && !blocked;
-        // Keep the windows while a game runs (hidden when it is in the background); create
-        // nothing at all otherwise.
-        let needed = (self.game.is_some() && (stats_on || pad_on)) || preview;
-        if !needed {
-            if self.studio.windows_alive {
-                self.studio.windows_alive = false;
-                self.studio.stats_win = OvWin::default();
-                self.studio.pad_win = OvWin::default();
-            }
-            self.studio.pad_active.store(false, Ordering::Relaxed);
-            return;
-        }
-        self.studio.windows_alive = true;
-        let visible = in_front || preview;
-        let show_stats = visible && (stats_on || (preview && s.ov_enabled));
-        let show_pad = visible && (pad_on || (preview && s.pad_enabled));
-        self.studio.pad_active.store(show_pad, Ordering::Relaxed);
+        // The live overlays on the game screen are optional (off by default); recordings get
+        // their overlays afterwards, from the logged timeline.
+        let stats_on = self.game.is_some() && s.ov_enabled && !blocked;
+        let pad_on = self.game.is_some() && s.pad_enabled && !blocked;
+        let show_stats = in_front && stats_on;
+        let show_pad = in_front && pad_on;
+        self.studio.pad_active.store(show_pad || self.studio.logging_pad, Ordering::Relaxed);
 
-        // Feed the stats overlay 4 times a second.
-        if self.studio.last_feed.elapsed() >= Duration::from_millis(250) {
+        // Fresh stats 4 times a second, for the live overlay and the recording's timeline.
+        if (stats_on || pad_on || recording) && self.studio.last_feed.elapsed() >= Duration::from_millis(250) {
             self.studio.last_feed = Instant::now();
             let stats = self.feed();
             let mut sh = self.studio.shared.lock().unwrap();
@@ -325,7 +325,7 @@ impl App {
                 sh.settings = self.studio.s.clone();
             }
             sh.stats = stats;
-            sh.pad_preview = preview;
+            sh.pad_preview = false;
             drop(sh);
             if show_stats {
                 ctx.request_repaint_of(stats_id());
@@ -334,6 +334,18 @@ impl App {
                 ctx.request_repaint_of(pad_id());
             }
         }
+
+        // Keep the windows while a game runs with them switched on (hidden when the game is in
+        // the background); create nothing otherwise.
+        if !(stats_on || pad_on) {
+            if self.studio.windows_alive {
+                self.studio.windows_alive = false;
+                self.studio.stats_win = OvWin::default();
+                self.studio.pad_win = OvWin::default();
+            }
+            return;
+        }
+        self.studio.windows_alive = true;
 
         let builder = |title: &str, size: Vec2| {
             egui::ViewportBuilder::default()
@@ -373,13 +385,14 @@ impl App {
             fit(ui.ctx(), overlay::PAD_SIZE * set.pad_scale);
         });
 
-        // Place both on the game's screen (the main screen when previewing without a game).
+        // Place both on the game's screen.
         let mon = game_hwnd
             .and_then(|h| win::monitor_of(h as _))
             .or_else(|| win::monitors().into_iter().find(|m| m.primary));
         let Some(mon) = mon else { return };
-        let capture_stats = if recording { s.rec_stats } else { s.capture_visible };
-        let capture_pad = if recording { s.rec_pad } else { s.capture_visible };
+        // While recording here, keep them out of the video: it gets its own overlays later.
+        let capture_stats = !recording && s.capture_visible;
+        let capture_pad = !recording && s.capture_visible;
         let (sa, sdx, sdy) = (s.ov_anchor, s.ov_dx, s.ov_dy);
         let (pa, pdx, pdy) = (s.pad_anchor, s.pad_dx, s.pad_dy);
         if let Some(r) = self.studio.stats_win.find(overlay::STATS_TITLE) {
@@ -475,7 +488,7 @@ impl App {
             return;
         }
         // Just the game: crop to its client area unless it fills the screen.
-        let region = match (hwnd, mon) {
+        let region = match (hwnd, mon.clone()) {
             (Some(h), Some(m)) if !win::covers_monitor(h) => win::client_rect_screen(h).map(|c| {
                 let l = c.left.max(m.rect.left);
                 let t = c.top.max(m.rect.top);
@@ -485,30 +498,75 @@ impl App {
             }),
             _ => None,
         };
-        let stamp = bench::stamp().0;
-        let opts = recorder::Options {
-            encoder,
-            fps: s.rec_fps,
-            quality: s.rec_quality,
-            audio: s.rec_audio,
-            region,
-            path: recorder::output_path(&g.info.title, &stamp),
+        let size = match (region, mon.or_else(|| win::monitors().into_iter().find(|m| m.primary))) {
+            (Some((_, _, w, h)), _) => (w & !1, h & !1),
+            (None, Some(m)) => (m.rect.w(), m.rect.h()),
+            (None, None) => (1920, 1080),
         };
+        // With overlays the clean recording goes to Raw; the exporter writes the final video
+        // once the game has closed. Without, it is the final video.
+        let overlays = s.rec_stats || s.rec_pad;
+        let stamp = bench::stamp().0;
+        let mut path = recorder::output_path(&g.info.title, &stamp);
+        if overlays {
+            path = recorder::raw_dir().join(path.file_name().unwrap_or_default());
+        }
+        let opts = recorder::Options { encoder, fps: s.rec_fps, quality: s.rec_quality, audio: s.rec_audio, region, path: path.clone() };
+        let (fps, title, rec_pad) = (s.rec_fps, g.info.title.clone(), s.rec_pad);
         match Recorder::start(opts) {
             Ok(r) => {
                 let msg = format!("Recording · {}", recorder::encoder_label(r.encoder));
                 self.studio.rec = Some(r);
+                if overlays {
+                    let pad = rec_pad.then(|| self.studio.pad.clone());
+                    self.studio.logging_pad = rec_pad;
+                    self.studio.pad_active.store(true, Ordering::Relaxed);
+                    match telemetry::Logger::start(telemetry::path_for(&path), size, fps, &title, self.studio.shared.clone(), pad) {
+                        Ok(l) => {
+                            self.studio.logger = Some(l);
+                            self.studio.rec_raw = Some(path);
+                        }
+                        Err(e) => self.studio.error = Some(format!("Overlays will be missing: {e}")),
+                    }
+                }
                 self.studio.toast(msg);
             }
             Err(e) => self.studio.error = Some(e),
         }
     }
 
+    /// End the timeline and hand the clean recording to the exporter.
+    fn rec_finish_timeline(&mut self, video_start: Option<Instant>) {
+        self.studio.logging_pad = false;
+        if let Some(l) = self.studio.logger.take() {
+            l.finish(video_start);
+        }
+        if let Some(raw) = self.studio.rec_raw.take() {
+            export::spawn(&raw);
+            self.studio.recordings.0 = Instant::now() - Duration::from_secs(60);
+        }
+    }
+
     fn rec_stop(&mut self) {
         if let Some(r) = self.studio.rec.take() {
+            let start = r.video_start();
+            let exporting = self.studio.rec_raw.is_some();
             let path = r.stop();
+            self.rec_finish_timeline(start);
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            self.studio.toast(format!("Saved {name}"));
+            self.studio.toast(if exporting { "Saved; overlays are added after the game closes".to_string() } else { format!("Saved {name}") });
+        }
+    }
+
+    /// The dashboard is closing: finish the recording and its timeline before we go.
+    pub(super) fn studio_shutdown(&mut self) {
+        if self.studio.bench.is_some() {
+            self.bench_finish();
+        }
+        if let Some(r) = self.studio.rec.take() {
+            let start = r.video_start();
+            r.stop_and_wait();
+            self.rec_finish_timeline(start);
         }
     }
 
@@ -539,7 +597,7 @@ impl App {
                 ui.add_space(4.0);
                 let enc = recorder::resolve_encoder(&s.rec_encoder).map(recorder::encoder_label).unwrap_or("no hardware encoder found");
                 ui.label(RichText::new(format!("{enc} · {} fps · quality {}", s.rec_fps, s.rec_quality)).color(DIM));
-                ui.label(RichText::new("Overlays left out of the video can still show on your screen.").color(DIM));
+                ui.label(RichText::new("Nothing is drawn on your game screen. The overlays are added to the video after the game closes.").color(DIM));
                 if let Some(e) = &self.studio.error {
                     ui.colored_label(Color32::from_rgb(248, 113, 113), e);
                 }
@@ -638,10 +696,62 @@ impl App {
         }
     }
 
+    /// A 16:9 stand-in for the recorded video with the overlays where they will land, plus
+    /// the overlay at its real size, so changes can be judged without a game.
+    fn video_preview(&mut self, ui: &mut egui::Ui, actual: Option<bool>) {
+        let s = self.studio.s.clone();
+        let w = ui.available_width().min(560.0);
+        let h = w * 9.0 / 16.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(w, h), egui::Sense::hover());
+        let p = ui.painter_at(rect);
+        let ground = rect.top() + h * 0.62;
+        p.rect_filled(egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), ground)), 0.0, Color32::from_rgb(52, 78, 112));
+        p.rect_filled(egui::Rect::from_min_max(egui::pos2(rect.left(), ground), rect.max), 0.0, Color32::from_rgb(44, 58, 40));
+        p.circle_filled(egui::pos2(rect.left() + w * 0.7, rect.top() + h * 0.3), h * 0.09, Color32::from_rgb(250, 214, 140));
+        p.text(rect.center_bottom() - vec2(0.0, 8.0), egui::Align2::CENTER_BOTTOM, "Preview of the recorded video", egui::FontId::proportional(11.0), Color32::from_white_alpha(110));
+        let f = w / 1920.0;
+        let video = win::Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let sample = Stats { preview: true, ..Default::default() };
+        let pad = sample_pad();
+        if s.rec_stats {
+            let mut small = s.clone();
+            small.ov_scale *= f;
+            let size = self.studio.preview_size;
+            let (x, y) = overlay::position(&video, 96, (size.x / f) as i32, (size.y / f) as i32, s.ov_anchor, s.ov_dx, s.ov_dy);
+            let r = egui::Rect::from_min_size(rect.min + vec2(x as f32 * f, y as f32 * f), size);
+            self.studio.preview_size = overlay::draw_stats(&mut ui.new_child(egui::UiBuilder::new().max_rect(r)), &small, &sample);
+        }
+        if s.rec_pad {
+            let mut small = s.clone();
+            small.pad_scale *= f;
+            let size = overlay::PAD_SIZE * small.pad_scale;
+            let (x, y) = overlay::position(&video, 96, (size.x / f) as i32, (size.y / f) as i32, s.pad_anchor, s.pad_dx, s.pad_dy);
+            let r = egui::Rect::from_min_size(rect.min + vec2(x as f32 * f, y as f32 * f), size);
+            overlay::draw_pad(&mut ui.new_child(egui::UiBuilder::new().max_rect(r)), &small, &pad, true);
+        }
+        // Real size (as in a 1080p video).
+        if let Some(stats) = actual {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Actual size in a 1080p video").color(DIM));
+            let size = if stats { self.studio.preview_size / f.max(0.01) } else { overlay::PAD_SIZE * s.pad_scale };
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), size.y.min(420.0) + 8.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, 4.0, Color32::from_rgb(52, 78, 112));
+            let inner = egui::Rect::from_min_size(r.min + vec2(4.0, 4.0), size);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+            if stats {
+                overlay::draw_stats(&mut child, &s, &sample);
+            } else {
+                overlay::draw_pad(&mut child, &s, &pad, true);
+            }
+        }
+        ui.add_space(8.0);
+    }
+
     fn tab_overlay(&mut self, ui: &mut egui::Ui) {
+        hint(ui, "FPS and stats drawn into your recordings, like a benchmark video. Nothing is drawn on the game screen: the overlay is added to the video after the game closes, so it costs the game nothing.");
+        self.video_preview(ui, Some(true));
         let s = &mut self.studio.s;
-        hint(ui, "A small click-through window over the game. It never touches the game itself. While this page is open it shows sample numbers on the main screen.");
-        ui.checkbox(&mut s.ov_enabled, RichText::new("Show the performance overlay").strong());
+        ui.checkbox(&mut s.rec_stats, RichText::new("Add the stats overlay to recordings").strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label("Style");
@@ -665,11 +775,14 @@ impl App {
                 }
             }
         });
+        ui.add_space(8.0);
+        ui.checkbox(&mut s.ov_enabled, "Also show it live on the game screen while playing (off keeps the game screen clean)");
     }
 
     fn tab_look(&mut self, ui: &mut egui::Ui) {
+        hint(ui, "Colours, bars and graph for both overlays.");
+        self.video_preview(ui, Some(true));
         let s = &mut self.studio.s;
-        hint(ui, "Colours, bars and graph for both overlays. Changes show live on the main screen.");
         ui.label(RichText::new("Theme").strong());
         ui.horizontal_wrapped(|ui| {
             for t in &overlay::THEMES {
@@ -708,10 +821,11 @@ impl App {
 
     fn tab_controller(&mut self, ui: &mut egui::Ui) {
         let pad = *self.studio.pad.lock().unwrap();
+        hint(ui, "Your controller input drawn into recordings: sticks, triggers and buttons as you press them. Read through XInput, the standard Windows gamepad API. PlayStation controllers show up through Steam Input or DS4Windows.");
+        self.video_preview(ui, Some(false));
         let s = &mut self.studio.s;
-        hint(ui, "Shows sticks, triggers and buttons as you press them. Read through XInput, the standard Windows gamepad API. PlayStation controllers show up through Steam Input or DS4Windows.");
-        ui.checkbox(&mut s.pad_enabled, RichText::new("Show the controller overlay").strong());
-        let status = if pad.connected { format!("Controller found (slot {})", pad.slot + 1) } else { "No controller found yet".into() };
+        ui.checkbox(&mut s.rec_pad, RichText::new("Add the controller overlay to recordings").strong());
+        let status = if pad.connected { format!("Controller found (slot {})", pad.slot + 1) } else { "No controller found right now".into() };
         ui.label(RichText::new(status).color(if pad.connected { GOOD } else { DIM }));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -731,18 +845,48 @@ impl App {
             ui.label(RichText::new("(0 = always shown)").color(DIM));
         });
         ui.label(RichText::new("Colours follow the theme on the Look tab.").color(DIM));
+        ui.add_space(8.0);
+        ui.checkbox(&mut s.pad_enabled, "Also show it live on the game screen while playing");
+    }
+
+    fn recordings(&mut self) -> Vec<(std::path::PathBuf, String)> {
+        if self.studio.recordings.0.elapsed() > Duration::from_secs(2) {
+            let mut v: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(recorder::raw_dir())
+                .map(|rd| {
+                    rd.flatten()
+                        .filter_map(|e| {
+                            let name = e.file_name().to_string_lossy().to_string();
+                            let stem = name.strip_suffix(".gsm.tsv")?;
+                            let t = e.metadata().and_then(|m| m.modified()).ok()?;
+                            Some((t, recorder::raw_dir().join(format!("{stem}.mp4"))))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.sort_by(|a, b| b.0.cmp(&a.0));
+            let list = v
+                .into_iter()
+                .take(8)
+                .map(|(_, p)| {
+                    let st = export::read_status(&p).unwrap_or_else(|| "Not exported yet".into());
+                    (p, st)
+                })
+                .collect();
+            self.studio.recordings = (Instant::now(), list);
+        }
+        self.studio.recordings.1.clone()
     }
 
     fn tab_recording(&mut self, ui: &mut egui::Ui) {
         let have = recorder::available_encoders();
         let ff = recorder::ffmpeg();
-        let s = &mut self.studio.s;
-        hint(ui, "Records the game's screen with the GPU's own video encoder, like a YouTube benchmark video. Saved to Videos\\Game Stat Monitor.");
+        hint(ui, "Records the game's screen with the GPU's own video encoder. While you play only the clean video is recorded, plus a small log of stats and controller input; the overlays are added after the game closes, by a background job that pauses whenever a game is running.");
         match &ff {
             Some(p) => ui.label(RichText::new(format!("FFmpeg: {}", p.display())).color(DIM)),
             None => ui.colored_label(Color32::from_rgb(250, 176, 5), "FFmpeg not found. Install it with: winget install Gyan.FFmpeg"),
         };
         ui.add_space(6.0);
+        let s = &mut self.studio.s;
         egui::ComboBox::from_label("Video encoder")
             .selected_text(recorder::encoder_label(&s.rec_encoder))
             .width(260.0)
@@ -757,9 +901,9 @@ impl App {
             });
         if let Some(e) = recorder::resolve_encoder(&s.rec_encoder) {
             let note = if recorder::crosses_gpus(e) {
-                "This encoder is on a different GPU from the screen, so frames are copied through system memory: more CPU work."
+                "This encoder is on a different GPU from the screen, so frames are copied through system memory while recording: more CPU work."
             } else {
-                "Same GPU as the screen: frames stay on the GPU."
+                "Same GPU as the screen: while recording, frames never leave the GPU."
             };
             ui.label(RichText::new(format!("Using {}. {note}", recorder::encoder_label(e))).color(DIM));
         }
@@ -772,11 +916,11 @@ impl App {
         ui.add(egui::Slider::new(&mut s.rec_quality, 16..=34).text("Quality level (lower = sharper, bigger files)"));
         ui.checkbox(&mut s.rec_audio, "Record game audio (everything you hear)");
         ui.add_space(6.0);
-        ui.label(RichText::new("Overlays in the video").strong());
-        ui.checkbox(&mut s.rec_stats, "Performance overlay");
-        ui.checkbox(&mut s.rec_pad, "Controller overlay");
-        ui.checkbox(&mut s.rec_ask, "Ask which overlays to include each time, even from the hotkey");
-        ui.label(RichText::new("Recording records the main screen. A windowed game is cropped to its window.").color(DIM));
+        ui.label(RichText::new("Overlays added to the video").strong());
+        ui.checkbox(&mut s.rec_stats, "Stats overlay (set up on the Overlay and Look tabs)");
+        ui.checkbox(&mut s.rec_pad, "Controller overlay (set up on the Controller tab)");
+        ui.checkbox(&mut s.rec_ask, "Ask before each recording, even from the hotkey");
+        ui.label(RichText::new("Records the main screen. A windowed game is cropped to its window.").color(DIM));
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let label = if self.studio.rec.is_some() { "Stop recording" } else { "Start recording" };
@@ -788,13 +932,38 @@ impl App {
                 }
             }
             if ui.button("Open videos folder").clicked() {
-                let dir = recorder::output_path("x", "x").parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                let _ = std::fs::create_dir_all(&dir);
-                open_folder(&dir);
+                let _ = std::fs::create_dir_all(recorder::videos_dir());
+                open_folder(&recorder::videos_dir());
             }
         });
         if let Some(e) = &self.studio.error {
             ui.colored_label(Color32::from_rgb(248, 113, 113), e);
+        }
+        let list = self.recordings();
+        if !list.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new("Recent recordings").strong());
+            hint(ui, "Export again to redo the overlays with your current settings. The clean recordings are kept in the Raw folder.");
+            egui::Grid::new("recs").num_columns(3).striped(true).spacing([12.0, 4.0]).show(ui, |ui| {
+                for (raw, status) in list {
+                    let name = raw.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    ui.label(name);
+                    let busy = status.starts_with("Adding") || status.starts_with("Waiting") || status.starts_with("Paused");
+                    let short = if status.starts_with("Done") { "Ready".to_string() } else { status.clone() };
+                    ui.label(RichText::new(short).color(if status.starts_with("Failed") { Color32::from_rgb(248, 113, 113) } else { DIM })).on_hover_text(&status);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!busy && raw.is_file(), egui::Button::new("Export again")).clicked() {
+                            export::spawn(&raw);
+                            self.studio.recordings.0 = Instant::now() - Duration::from_secs(60);
+                        }
+                        let done = export::final_path(&raw);
+                        if ui.add_enabled(done.is_file(), egui::Button::new("Play")).clicked() {
+                            let _ = std::process::Command::new("explorer.exe").arg(&done).spawn();
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
         }
     }
 
@@ -916,7 +1085,7 @@ fn anchor_picker(ui: &mut egui::Ui, label: &str, a: &mut Anchor) {
         for (i, x) in Anchor::ALL.iter().enumerate() {
             let (col, row) = ((i % 3) as f32, (i / 3) as f32);
             let r = egui::Rect::from_min_size(rect.min + vec2(col * (cw + gap), row * (cell + gap)), vec2(cw, cell));
-            let resp = ui.interact(r, ui.id().with((label, i)), egui::Sense::click()).on_hover_text(x.label());
+            let resp = ui.interact(r, ui.scope_id().with((label, i)), egui::Sense::click()).on_hover_text(x.label());
             let c = if *a == *x {
                 C_FPS
             } else if resp.hovered() {
@@ -931,6 +1100,20 @@ fn anchor_picker(ui: &mut egui::Ui, label: &str, a: &mut Anchor) {
         }
         ui.label(RichText::new(a.label()).color(DIM));
     });
+}
+
+/// Controller state for previews: A and RB pressed, a trigger half down, sticks moved.
+fn sample_pad() -> Pad {
+    Pad {
+        connected: true,
+        buttons: controller::A | controller::RSHOULDER,
+        rt: 170,
+        lx: 15000,
+        ly: 18000,
+        rx: -9000,
+        ry: -4000,
+        ..Default::default()
+    }
 }
 
 /// A small filled square in a colour, for theme swatches.

@@ -382,6 +382,10 @@ pub fn run(fixed_pid: Option<u32>, open_settings: Option<String>) {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.studio_shutdown();
+    }
+
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0.0; 4] // overlays are transparent; the dashboard fills its own background
     }

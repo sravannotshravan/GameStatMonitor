@@ -157,6 +157,8 @@ pub struct Recorder {
     stdin: Option<ChildStdin>,
     audio: Option<Loopback>,
     errors: Arc<Mutex<String>>,
+    /// When the first video frame was captured, estimated from FFmpeg's progress reports.
+    video_start: Arc<Mutex<Option<Instant>>>,
     pub path: PathBuf,
     pub start: Instant,
     pub encoder: &'static str,
@@ -175,9 +177,14 @@ fn video_args(o: &Options) -> (String, Vec<String>) {
         // Encoder on another GPU: bring frames to system memory (heavier, but works).
         _ => format!("{grab},hwdownload,format=bgra"),
     };
-    let q = o.quality.clamp(10, 40).to_string();
-    let gop = (o.fps * 2).to_string();
-    let enc: Vec<String> = match vendor_of(o.encoder) {
+    (chain, encoder_args(o.encoder, o.fps, o.quality))
+}
+
+/// Constant-quality settings for each vendor's encoder.
+pub fn encoder_args(encoder: &str, fps: u32, quality: u32) -> Vec<String> {
+    let q = quality.clamp(10, 40).to_string();
+    let gop = (fps * 2).to_string();
+    match vendor_of(encoder) {
         Vendor::Nvidia => vec!["-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", &q, "-b:v", "0", "-g", &gop],
         Vendor::Amd => vec!["-quality", "balanced", "-rc", "cqp", "-qp_i", &q, "-qp_p", &q, "-g", &gop],
         Vendor::Intel => vec!["-preset", "medium", "-global_quality", &q, "-g", &gop],
@@ -185,8 +192,31 @@ fn video_args(o: &Options) -> (String, Vec<String>) {
     }
     .into_iter()
     .map(String::from)
-    .collect();
-    (chain, enc)
+    .collect()
+}
+
+/// Read FFmpeg's `-progress` reports; each says how much video is out, which dates the first
+/// frame. The earliest estimate is the best (reports only arrive late, never early).
+pub fn watch_progress(out: std::process::ChildStdout, start: Arc<Mutex<Option<Instant>>>, done_us: Option<Arc<std::sync::atomic::AtomicU64>>) {
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            let Some(v) = line.strip_prefix("out_time_us=") else { continue };
+            let Ok(us) = v.trim().parse::<i64>() else { continue };
+            if us <= 0 {
+                continue;
+            }
+            if let Some(d) = &done_us {
+                d.store(us as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(t) = Instant::now().checked_sub(Duration::from_micros(us as u64)) {
+                let mut s = start.lock().unwrap();
+                if s.is_none_or(|old| t < old) {
+                    *s = Some(t);
+                }
+            }
+        }
+    });
 }
 
 impl Recorder {
@@ -213,8 +243,8 @@ impl Recorder {
         }
         cmd.args(["-c:v", o.encoder]).args(&enc);
         // Fragmented MP4: the file stays playable even if recording is cut off.
-        cmd.args(["-movflags", "+frag_keyframe+empty_moov+default_base_moof"]).arg(&o.path);
-        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).creation_flags_no_window();
+        cmd.args(["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-progress", "pipe:1", "-stats_period", "0.25"]).arg(&o.path);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags_no_window();
         let mut child = cmd.spawn().map_err(|e| format!("could not start FFmpeg: {e}"))?;
         crate::win::tie_child_to_us(&child);
         let errors = Arc::new(Mutex::new(String::new()));
@@ -236,7 +266,11 @@ impl Recorder {
             });
         }
         let stdin = child.stdin.take();
-        let mut r = Recorder { child, stdin, audio, errors, path: o.path, start: Instant::now(), encoder: o.encoder };
+        let video_start = Arc::new(Mutex::new(None));
+        if let Some(out) = child.stdout.take() {
+            watch_progress(out, video_start.clone(), None);
+        }
+        let mut r = Recorder { child, stdin, audio, errors, video_start, path: o.path, start: Instant::now(), encoder: o.encoder };
         // A bad encoder or capture setting fails within a moment; report it instead of a dead file.
         std::thread::sleep(Duration::from_millis(700));
         if let Ok(Some(_)) = r.child.try_wait() {
@@ -245,6 +279,19 @@ impl Recorder {
             return Err(if msg.is_empty() { "FFmpeg stopped right away".into() } else { msg });
         }
         Ok(r)
+    }
+
+    pub fn video_start(&self) -> Option<Instant> {
+        *self.video_start.lock().unwrap()
+    }
+
+    /// Stop and wait (up to 10 s) for the file to be finished. For shutdown.
+    pub fn stop_and_wait(mut self) -> PathBuf {
+        if let Some(mut s) = self.stdin.take() {
+            let _ = s.write_all(b"q");
+        }
+        self.finish();
+        self.path.clone()
     }
 
     pub fn running(&mut self) -> bool {
@@ -267,7 +314,7 @@ impl Recorder {
 
     fn finish(&mut self) {
         let t = Instant::now();
-        while matches!(self.child.try_wait(), Ok(None)) && t.elapsed() < Duration::from_secs(15) {
+        while matches!(self.child.try_wait(), Ok(None)) && t.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(100));
         }
         let _ = self.child.kill();
@@ -277,11 +324,20 @@ impl Recorder {
     }
 }
 
+/// Finished videos: `Videos\Game Stat Monitor`.
+pub fn videos_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join(r"Videos\Game Stat Monitor")
+}
+
+/// Clean recordings waiting for (or kept after) the overlay export: `...\Raw`.
+pub fn raw_dir() -> PathBuf {
+    videos_dir().join("Raw")
+}
+
 /// `Videos\Game Stat Monitor\<game> <stamp>.mp4`
 pub fn output_path(game: &str, stamp: &str) -> PathBuf {
-    let base = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join(r"Videos\Game Stat Monitor");
     let safe: String = game.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
-    base.join(format!("{} {stamp}.mp4", safe.trim()))
+    videos_dir().join(format!("{} {stamp}.mp4", safe.trim()))
 }
 
 #[cfg(test)]
@@ -315,7 +371,12 @@ mod tests {
         let r = Recorder::start(Options { encoder: enc, fps: 60, quality: 23, audio: true, region: Some((0, 0, 1280, 720)), path: path.clone() })
             .expect("recording starts");
         assert!(r.audio.is_some(), "loopback audio opened");
+        let spawned = Instant::now();
         std::thread::sleep(Duration::from_secs(3));
+        let start = r.video_start().expect("first frame dated from FFmpeg progress");
+        let lead = spawned.saturating_duration_since(start).as_secs_f64() + start.saturating_duration_since(spawned).as_secs_f64();
+        println!("first frame {lead:.3} s from the start call returning");
+        assert!(lead < 2.0);
         let mut r = r;
         if let Some(mut s) = r.stdin.take() {
             let _ = s.write_all(b"q");
