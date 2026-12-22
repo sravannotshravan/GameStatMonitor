@@ -4,11 +4,13 @@
 
 <p align="center">
   Live game stats for Windows, on a second screen or as a slim overlay on your game.<br>
-  It opens by itself when a game starts and closes when you quit.
+  It opens by itself when a game starts and closes when you quit.<br>
+  Written in <a href="https://www.rust-lang.org/">Rust</a>.
 </p>
 
 <p align="center">
   <a href="https://github.com/sravannotshravan/GameStatMonitor/actions/workflows/build.yml"><img src="https://github.com/sravannotshravan/GameStatMonitor/actions/workflows/build.yml/badge.svg" alt="Build status"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024_edition-b7410e?logo=rust" alt="Rust, 2024 edition"></a>
 </p>
 
 <p align="center">
@@ -111,6 +113,8 @@ Still stuck? [Open an issue](https://github.com/sravannotshravan/GameStatMonitor
 - Confirm which anti-cheat games work with RTSS.
 
 ## Build it yourself
+
+The app is written in Rust, with [egui](https://github.com/emilk/egui) for the interface. It builds to a single exe.
 
 You need [Rust](https://rustup.rs/) with the Visual Studio C++ build tools, and [Inno Setup 6](https://jrsoftware.org/isinfo.php) for the installer.
 
