@@ -75,7 +75,13 @@ The GPU tile shows which card is working, here an RTX 4060 and then a Radeon 890
 
 To remove the app, go to **Settings > Apps > Installed apps**. Uninstalling asks whether to delete your settings and benchmark results too.
 
-Your settings and benchmark results stay in the app's folder, `%LOCALAPPDATA%\Programs\Game Stat Monitor`. The app doesn't send anything over the internet.
+Your settings and benchmark results stay in the app's folder, `%LOCALAPPDATA%\Programs\Game Stat Monitor`. The app never sends them anywhere.
+
+## Updates
+
+Press **Check for updates** at the top right of the dashboard. If there's a newer version, the button changes to **Get** and its number. Press it again to open the download page, then run the new installer over your current copy. Your settings and layout are kept.
+
+This is the only time the app goes online. It asks GitHub for the latest version number, and only when you press the button. Like any website you visit, GitHub sees your IP address.
 
 ## The background watcher
 
@@ -124,7 +130,7 @@ Still stuck? [Open an issue](https://github.com/sravannotshravan/GameStatMonitor
 
 ## Roadmap
 
-- **Phone app.** Use your phone or tablet as the second screen, with live stats sent from your PC over your home Wi-Fi. It would be optional and off by default, so the app stays offline unless you turn it on.
+- **Phone app.** Use your phone or tablet as the second screen, with live stats sent from your PC over your home Wi-Fi. It would be optional and off by default, so nothing is sent unless you turn it on.
 - **macOS version.** The interface, settings and benchmarks should carry over. Sensors, game detection, overlays and recording need Mac versions. FPS is the open question, because macOS has no direct match for PresentMon. It also needs testing on a real Mac, so help is welcome.
 - Temperature, power and clock for AMD and Intel GPUs.
 - Test more anti-cheat games with RTSS. Apex Legends works so far.

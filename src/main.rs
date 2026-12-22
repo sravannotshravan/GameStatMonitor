@@ -15,6 +15,7 @@ mod settings;
 mod sources;
 mod telemetry;
 mod ui;
+mod update;
 mod vrender;
 mod watcher;
 mod win;

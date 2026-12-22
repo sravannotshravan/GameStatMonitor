@@ -133,6 +133,7 @@ pub struct App {
     arrange: arrange::Editor,
     close_now: bool,
     studio: studio::Studio,
+    updates: crate::update::Updates,
 }
 
 impl App {
@@ -185,6 +186,7 @@ impl App {
             arrange: Default::default(),
             close_now: false,
             studio: studio::Studio::new(ctx, surface != Surface::Settings),
+            updates: Default::default(),
         }
     }
 
@@ -840,7 +842,12 @@ impl App {
         if cresp.clicked() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        let lay = Rect::from_min_max(pos2(close.left() - u - u * 9.0, mid - bh * 0.5), pos2(close.left() - u, mid + bh * 0.5));
+        let upd = Rect::from_min_max(pos2(close.left() - u - u * 14.5, mid - bh * 0.5), pos2(close.left() - u, mid + bh * 0.5));
+        let (upd_label, newer) = self.updates.label();
+        if button(ui, p, upd, "update-btn", &upd_label, newer, u) {
+            self.updates.press();
+        }
+        let lay = Rect::from_min_max(pos2(upd.left() - u - u * 9.0, upd.top()), pos2(upd.left() - u, upd.bottom()));
         if button(ui, p, lay, "layout-btn", "Layout", false, u) {
             self.arrange.on = true;
         }
@@ -946,7 +953,7 @@ impl App {
             None => {
                 self.logos.app.draw(&lp, pos2(ir.left(), mid), ir.width() / self.logos.app.width);
                 text(&lp, pos2(x0, mid - u * 1.6), Align2::LEFT_CENTER, "Waiting for a game…", u * 3.0, TEXT);
-                text(&lp, pos2(x0, mid + u * 1.6), Align2::LEFT_CENTER, "Start a game in fullscreen or borderless; it is picked up automatically.", u * 1.5, FAINT_TEXT);
+                text(&lp, pos2(x0, mid + u * 1.6), Align2::LEFT_CENTER, "Start one in fullscreen or borderless to see its stats.", u * 1.5, FAINT_TEXT);
             }
         }
     }

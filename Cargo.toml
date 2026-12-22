@@ -1,6 +1,6 @@
 [package]
 name = "game-stat-monitor"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Game stats on a second screen or as an overlay: FPS, frame times, temperatures, benchmarks and recording"
 license = "MIT"
@@ -40,6 +40,7 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_System_Pipes",
     "Win32_System_IO",
     "Win32_System_Registry",
+    "Win32_Networking_WinHttp",
 ] }
 wmi = "0.18.4"
 

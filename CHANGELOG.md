@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2
+
+**Check for updates.** There's a new button at the top right of the dashboard. If a newer version is out, press it again to open the download page.
+
+The app goes online only when you press that button, and only to ask GitHub for the latest version number. It never checks by itself, and the watcher stays completely offline.
+
+If you have 0.1.0 or 0.1.1, install this version over it. Your settings and layout are kept.
+
 ## 0.1.1
 
 **New layout editor.** Press **Layout** on the dashboard, then arrange it directly:
