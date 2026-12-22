@@ -1,6 +1,6 @@
 [package]
 name = "game-stat-monitor"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Game stats on a second screen or as an overlay: FPS, frame times, temperatures, benchmarks and recording"
 license = "MIT"

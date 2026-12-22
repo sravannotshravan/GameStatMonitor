@@ -79,7 +79,11 @@ impl Pane {
     }
 }
 
-#[derive(Clone, Debug)]
+/// How many columns the grid can have, and how many rows one pane can fill.
+pub const COLUMNS: std::ops::RangeInclusive<usize> = 2..=6;
+pub const MAX_ROWS: usize = 3;
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub pane: Pane,
     pub visible: bool,
@@ -87,7 +91,7 @@ pub struct Item {
     pub h: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
     pub columns: usize,
     pub items: Vec<Item>,
@@ -198,11 +202,94 @@ impl Layout {
         (out, rows)
     }
 
-    pub fn move_before(&mut self, src: Pane, dst: Pane) {
-        let Some(si) = self.items.iter().position(|i| i.pane == src) else { return };
-        let item = self.items.remove(si);
-        let di = self.items.iter().position(|i| i.pane == dst).unwrap_or(self.items.len());
-        let di = if si <= di { di + 1 } else { di };
-        self.items.insert(di.min(self.items.len()), item);
+    /// The same layout with `pane` moved so that it lands as close as possible to a grid
+    /// position (column, row; fractions allowed). The other panes keep their order.
+    pub fn moved_near(&self, pane: Pane, to: (f32, f32)) -> Layout {
+        let Some(from) = self.items.iter().position(|i| i.pane == pane) else { return self.clone() };
+        let mut best = (f32::MAX, self.clone());
+        // The current place comes first, so it wins when another is only equally close.
+        for i in std::iter::once(from).chain(0..self.items.len()) {
+            let mut l = self.clone();
+            let item = l.items.remove(from);
+            l.items.insert(i, item);
+            let Some(at) = l.pack().0.into_iter().find(|x| x.0 == pane) else { continue };
+            let d = (at.1 as f32 - to.0).powi(2) + (at.2 as f32 - to.1).powi(2);
+            if d < best.0 - 1e-4 {
+                best = (d, l);
+            }
+        }
+        best.1
+    }
+
+    pub fn resized(&self, pane: Pane, w: usize, h: usize) -> Layout {
+        let mut l = self.clone();
+        if let Some(i) = l.items.iter_mut().find(|i| i.pane == pane) {
+            (i.w, i.h) = (w, h);
+        }
+        l
+    }
+
+    pub fn without(&self, pane: Pane) -> Layout {
+        let mut l = self.clone();
+        if let Some(i) = l.items.iter_mut().find(|i| i.pane == pane) {
+            i.visible = false;
+        }
+        l
+    }
+
+    /// Shows a hidden pane again, after the others.
+    pub fn with(&self, pane: Pane) -> Layout {
+        let mut l = self.clone();
+        if let Some(n) = l.items.iter().position(|i| i.pane == pane) {
+            let item = Item { visible: true, ..l.items.remove(n) };
+            l.items.push(item);
+        }
+        l
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(l: &Layout, p: Pane) -> (usize, usize) {
+        l.pack().0.into_iter().find(|x| x.0 == p).map(|x| (x.1, x.2)).unwrap()
+    }
+
+    #[test]
+    fn panes_move_to_where_they_are_dropped() {
+        let l = Layout::default();
+        for (pane, to) in [(Pane::Network, (0, 0)), (Pane::GpuLoad, (3, 3)), (Pane::Fps, (2, 1)), (Pane::Vram, (0, 3))] {
+            let m = l.moved_near(pane, (to.0 as f32 + 0.2, to.1 as f32 - 0.2));
+            assert_eq!(at(&m, pane), to, "{pane:?}");
+            assert_eq!(m.items.len(), l.items.len());
+        }
+        assert_eq!(l.moved_near(Pane::Ram, (3.1, 2.1)), l); // its own place
+    }
+
+    #[test]
+    fn removed_panes_can_be_added_back() {
+        let l = Layout::default().without(Pane::Fps);
+        assert!(!l.pack().0.iter().any(|x| x.0 == Pane::Fps));
+        let l = l.with(Pane::Fps);
+        assert_eq!(l.items.last().map(|i| (i.pane, i.visible, i.w)), Some((Pane::Fps, true, 2)));
+    }
+
+    #[test]
+    fn packed_panes_never_overlap() {
+        let mut l = Layout::default().resized(Pane::Ram, 4, 3).resized(Pane::Vram, 3, 2).with(Pane::Preview);
+        for columns in COLUMNS {
+            l.columns = columns;
+            let (placed, rows) = l.pack();
+            let mut used = std::collections::HashSet::new();
+            for (_, c, r, w, h) in placed {
+                assert!(c + w <= columns && r + h <= rows);
+                for x in c..c + w {
+                    for y in r..r + h {
+                        assert!(used.insert((x, y)));
+                    }
+                }
+            }
+        }
     }
 }

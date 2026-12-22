@@ -14,6 +14,7 @@ use crate::layout::{Layout, Pane};
 use crate::sources::{self, GpuSample, PresentMon};
 use crate::win;
 
+mod arrange;
 pub mod setup;
 mod studio;
 
@@ -129,8 +130,7 @@ pub struct App {
     layout: Layout,
     lossless: bool,
     lossless_at: Instant,
-    editing: bool,
-    dragging: Option<Pane>,
+    arrange: arrange::Editor,
     close_now: bool,
     studio: studio::Studio,
 }
@@ -182,8 +182,7 @@ impl App {
             layout: Layout::load(),
             lossless: false,
             lossless_at: Instant::now() - Duration::from_secs(60),
-            editing: false,
-            dragging: None,
+            arrange: Default::default(),
             close_now: false,
             studio: studio::Studio::new(ctx, surface != Surface::Settings),
         }
@@ -457,7 +456,7 @@ impl eframe::App for App {
             self.sample(rtss.as_deref());
             self.bench_sample();
         }
-        ctx.request_repaint_after(Duration::from_millis(if self.editing || self.studio.busy() { 16 } else { 250 }));
+        ctx.request_repaint_after(Duration::from_millis(if self.arrange.on || self.studio.busy() { 16 } else { 250 }));
 
         if self.surface != Surface::Dashboard {
             if self.surface == Surface::Settings {
@@ -479,71 +478,29 @@ impl eframe::App for App {
             let inner = full.shrink(pad);
 
             let header = Rect::from_min_size(inner.min, vec2(inner.width(), u * 9.0));
-            self.draw_header(ui, &p, header, u);
+            // Out of `self` while it draws the panes.
+            let (mut ed, mut layout) = (std::mem::take(&mut self.arrange), self.layout.clone());
+            if ed.on {
+                ed.bar(ui, &mut layout, header, u);
+            } else {
+                self.draw_header(ui, &p, header, u);
+                ed.on = std::mem::take(&mut self.arrange.on);
+            }
 
             let body = Rect::from_min_max(pos2(inner.left(), header.bottom() + pad), inner.max);
-            let (placed, rows) = self.layout.pack();
-            let cols = self.layout.columns.max(1) as f32;
-            let rows_f = rows.max(1) as f32;
-            let cw = (body.width() - pad * (cols - 1.0)) / cols;
-            let rh = (body.height() - pad * (rows_f - 1.0)) / rows_f;
-            let pointer = ctx.input(|i| i.pointer.hover_pos());
-            let released = ctx.input(|i| i.pointer.any_released());
-            let mut drop_on: Option<Pane> = None;
-
-            for &(pane, c, r, w, h) in &placed {
-                let rect = Rect::from_min_size(
-                    pos2(body.left() + c as f32 * (cw + pad), body.top() + r as f32 * (rh + pad)),
-                    vec2(cw * w as f32 + pad * (w as f32 - 1.0), rh * h as f32 + pad * (h as f32 - 1.0)),
-                );
-                if pane == Pane::Preview {
-                    preview_rect = Some(rect);
-                }
-                self.draw_pane(&p, pane, rect, u);
-                if self.editing {
-                    let resp = ui.interact(rect, egui::Id::new(("pane", pane.id())), egui::Sense::drag());
-                    if resp.drag_started() {
-                        self.dragging = Some(pane);
-                    }
-                    let hovered = pointer.is_some_and(|pt| rect.contains(pt));
-                    let is_src = self.dragging == Some(pane);
-                    let col = if is_src {
-                        C_FPS
-                    } else if self.dragging.is_some() && hovered {
-                        GOOD
-                    } else {
-                        DIM
-                    };
-                    p.rect_filled(rect, CornerRadius::same((u * 1.2) as u8), Color32::from_black_alpha(if is_src { 170 } else { 110 }));
-                    p.rect_stroke(rect, CornerRadius::same((u * 1.2) as u8), Stroke::new(2.0, col), StrokeKind::Inside);
-                    text(&p, rect.center() - vec2(0.0, u * 1.2), Align2::CENTER_CENTER, pane.label(), u * 2.4, TEXT);
-                    text(&p, rect.center() + vec2(0.0, u * 1.6), Align2::CENTER_CENTER, "drag onto another pane to move", u * 1.5, DIM);
-                    if released && hovered && self.dragging.is_some_and(|d| d != pane) {
-                        drop_on = Some(pane);
-                    }
-                }
+            preview_rect = ed.show(ui, &mut layout, body, u, &|p, pane, r| self.draw_pane(p, pane, r, u));
+            if std::mem::take(&mut ed.dirty) {
+                layout.save();
             }
-            if let (Some(src), Some(dst)) = (self.dragging, drop_on) {
-                self.layout.move_before(src, dst);
-                self.layout.save();
-            }
-            if released {
-                self.dragging = None;
-            }
-            if placed.is_empty() {
-                text(&p, body.center(), Align2::CENTER_CENTER, "All panes are hidden. Use Layout to show some.", u * 2.2, DIM);
-            }
+            (self.arrange, self.layout) = (ed, layout);
         });
 
         // Preview thumbnail: only while its pane is shown and nothing is drawn over it.
         match preview_rect {
-            Some(r) if !self.editing && !self.studio.busy() => self.update_thumb(&ctx, r),
+            Some(r) if !self.studio.busy() => self.update_thumb(&ctx, r),
             _ => self.thumb = None,
         }
 
-        if self.editing {
-            self.layout_window(&ctx);
-        }
         self.studio_tick(&ctx);
     }
 }
@@ -858,6 +815,7 @@ fn title_note(p: &egui::Painter, r: Rect, u: f32, s: &str) {
 
 fn button(ui: &egui::Ui, p: &egui::Painter, r: Rect, id: &str, label: &str, active: bool, u: f32) -> bool {
     let resp = ui.interact(r, egui::Id::new(id), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let c = if active { C_FPS } else if resp.hovered() { TEXT } else { DIM };
     p.rect(r, CornerRadius::same((u * 0.6) as u8), c.gamma_multiply(0.10), Stroke::new(1.0, c.gamma_multiply(0.6)), StrokeKind::Inside);
     text(p, r.center(), Align2::CENTER_CENTER, label, u * 1.6, c);
@@ -883,9 +841,8 @@ impl App {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         let lay = Rect::from_min_max(pos2(close.left() - u - u * 9.0, mid - bh * 0.5), pos2(close.left() - u, mid + bh * 0.5));
-        if button(ui, p, lay, "layout-btn", if self.editing { "Done" } else { "Layout" }, self.editing, u) {
-            self.editing = !self.editing;
-            self.dragging = None;
+        if button(ui, p, lay, "layout-btn", "Layout", false, u) {
+            self.arrange.on = true;
         }
         let set = lay.translate(vec2(-(lay.width() + u), 0.0));
         if button(ui, p, set, "settings-btn", "Settings", self.studio.open, u) {
@@ -1351,83 +1308,6 @@ impl App {
                 right: (inner.right() * ppp) as i32,
                 bottom: (inner.bottom() * ppp) as i32,
             });
-        }
-    }
-
-    fn layout_window(&mut self, ctx: &egui::Context) {
-        let mut changed = false;
-        let mut open = true;
-        egui::Window::new("Customize panes")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.label("Tick to show a pane. W and H set its size in grid cells. Drag panes on the dashboard to reorder.");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("Columns");
-                    for n in 2..=6 {
-                        if ui.selectable_label(self.layout.columns == n, n.to_string()).clicked() {
-                            self.layout.columns = n;
-                            changed = true;
-                        }
-                    }
-                });
-                ui.separator();
-                let n = self.layout.items.len();
-                let mut swap: Option<(usize, usize)> = None;
-                egui::Grid::new("panes").num_columns(5).spacing([14.0, 6.0]).show(ui, |ui| {
-                    for i in 0..n {
-                        let it = &mut self.layout.items[i];
-                        changed |= ui.checkbox(&mut it.visible, it.pane.label()).changed();
-                        ui.horizontal(|ui| {
-                            ui.label("W");
-                            for w in 1..=4 {
-                                if ui.selectable_label(it.w == w, w.to_string()).clicked() {
-                                    it.w = w;
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("H");
-                            for h in 1..=3 {
-                                if ui.selectable_label(it.h == h, h.to_string()).clicked() {
-                                    it.h = h;
-                                    changed = true;
-                                }
-                            }
-                        });
-                        if ui.add_enabled(i > 0, egui::Button::new("Up")).clicked() {
-                            swap = Some((i, i - 1));
-                        }
-                        if ui.add_enabled(i + 1 < n, egui::Button::new("Down")).clicked() {
-                            swap = Some((i, i + 1));
-                        }
-                        ui.end_row();
-                    }
-                });
-                if let Some((a, b)) = swap {
-                    self.layout.items.swap(a, b);
-                    changed = true;
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Reset to default").clicked() {
-                        self.layout = Layout::default();
-                        changed = true;
-                    }
-                    if ui.button("Done").clicked() {
-                        self.editing = false;
-                    }
-                });
-            });
-        if !open {
-            self.editing = false;
-        }
-        if changed {
-            self.layout.save();
         }
     }
 }

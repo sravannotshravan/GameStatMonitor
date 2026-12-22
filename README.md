@@ -33,6 +33,7 @@
 - **Controller overlay:** Xbox or PlayStation buttons, drawn as you press them.
 - **Recording:** uses your graphics card's encoder (NVENC, AMF or Quick Sync). Overlays are added after the game closes.
 - **Benchmarks:** timed runs with average FPS, lows and stutters, saved as CSV.
+- **Arrange it your way:** drag panes to move them, drag a corner to resize, and add or remove panes.
 - **Step-by-step setup** on first run, with live previews.
 
 ## Three ways to see your stats
@@ -45,6 +46,10 @@
 You choose in the setup, and can change it any time:
 
 ![The first setup page: overlay, automatic or dashboard](docs/setup.png)
+
+Press **Layout** on the dashboard to arrange it:
+
+![Editing the layout, with the menu for adding panes open](docs/layout.png)
 
 The GPU tile shows which card is working, here an RTX 4060 and then a Radeon 890M in the same laptop:
 
@@ -135,7 +140,7 @@ cargo test --release
 powershell -ExecutionPolicy Bypass -File .\installer\build.ps1
 ```
 
-The installer lands in `target\installer`. Pushing a tag such as `v0.1.0` makes GitHub build it and attach it to a draft release.
+The installer lands in `target\installer`. To publish a version, set it in `Cargo.toml`, add its notes to [CHANGELOG.md](CHANGELOG.md) and push a tag such as `v0.1.1`. GitHub then builds the installer and publishes the release.
 
 To run without the installer, copy `target\release\GameStatMonitor.exe` into a folder named `app` and run `install.ps1`. `uninstall.ps1` undoes that.
 

@@ -74,7 +74,7 @@ fn main() {
         return; // single screen: never cover the game
     };
     let lock = if surface == ui::Surface::Settings { "Local\\GameStatMonitorSettings" } else { "Local\\GameStatMonitorWindow" };
-    if !win::single_instance(lock) {
+    if !win::dev_any_screen() && !win::single_instance(lock) {
         return; // one of each at a time
     }
     ui::run(pid, open, surface);

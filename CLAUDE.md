@@ -16,7 +16,7 @@ Handy while developing:
 
 - `GameStatMonitor.exe --setup` opens the setup. Set `GSM_SETUP_STEP` to 0-6 to start on a given page.
 - `--settings overlay` opens the settings on a tab.
-- `--pid <pid>` shows the dashboard for one process. Set `GSM_DEV_ANY_SCREEN=1` if you have only one screen.
+- `--pid <pid>` shows the dashboard for one process. Set `GSM_DEV_ANY_SCREEN=1` if you have only one screen, or to run it beside an installed copy.
 - Settings are stored next to the exe. Copy the exe to an empty folder to test without touching your own.
 - Only one watcher, one stats window and one setup window can run at a time. If yours exits at once, another copy is open.
 
@@ -30,6 +30,7 @@ Handy while developing:
 | `src/sources.rs` | NVML, PresentMon, RTSS, Afterburner and temperature readings |
 | `src/gpus.rs` | Finds which GPU the game runs on |
 | `src/ui.rs`, `src/layout.rs` | Dashboard panes and their layout |
+| `src/ui/arrange.rs` | The layout editor: moving, resizing, adding and removing panes |
 | `src/ui/setup.rs`, `src/ui/studio.rs` | Setup wizard; settings, live overlays and benchmarks |
 | `src/overlay.rs`, `src/controller.rs` | Drawing the stats and controller overlays |
 | `src/recorder.rs`, `src/telemetry.rs`, `src/export.rs`, `src/vrender.rs`, `src/audio.rs` | Recording, then drawing the overlays into the video |
