@@ -315,6 +315,9 @@ pub struct PmState {
     pub record: Option<Vec<Frame>>,
 }
 
+/// The trace session PresentMon runs under.
+const SESSION: &str = "GameStatMonitor";
+
 pub struct PresentMon {
     pub state: Arc<Mutex<PmState>>,
     child: Arc<Mutex<Option<Child>>>,
@@ -393,7 +396,7 @@ fn run_one(
         "--output_stdout",
         "--no_console_stats",
         "--session_name",
-        "GameStatMonitor",
+        SESSION,
         "--stop_existing_session",
         "--terminate_on_proc_exit",
     ]);
@@ -491,6 +494,9 @@ fn kill(ch: &Arc<Mutex<Option<Child>>>) {
     if let Some(mut c) = ch.lock().unwrap().take() {
         let _ = c.kill();
         let _ = c.wait();
+        // Killed, so it could not end its trace. Windows would keep that running with nobody
+        // reading it, and then every other PresentMon on the PC gets no frames.
+        crate::win::stop_trace(SESSION);
     }
 }
 

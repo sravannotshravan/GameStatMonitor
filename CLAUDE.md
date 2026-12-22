@@ -46,6 +46,7 @@ To add an overlay stat: add it to `OvItem` in `settings.rs`, draw it in `overlay
 - **Never work around anti-cheat.** If it blocks a reading, say so in the interface. Overlays stay off by default in games with kernel anti-cheat.
 - **Stay offline.** The only internet request is the update check in `src/update.rs`, made only when someone presses **Check for updates**. No telemetry, no automatic checks, and the watcher never goes online.
 - **Keep the watcher tiny.** It checks every 2 seconds and takes no screenshots. If you change what it does, update `WATCHER_NOTE` in `ui/setup.rs` and the README, and measure it again.
+- **End PresentMon's trace.** A killed PresentMon leaves its trace session running, and that stops every other PresentMon on the PC from getting frames. `sources.rs` ends it by name.
 - **Show honest numbers.** Show `--` and a reason when a reading is missing. Never show another GPU's numbers or an estimate as if it were measured.
 - **Don't cost the game performance.** Slow work goes on a background thread (`win::background_thread`).
 - **Old settings files must still load.** Unknown or bad values fall back to defaults.
