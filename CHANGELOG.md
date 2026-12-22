@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.3
+
+Fixes:
+
+- **Missing FPS details.** Closing the stats could leave a Windows trace running. After that, PresentMon in other tools could get no frames, so their FPS, lows and frame times went missing. The trace now ends with the stats.
+- **Ordinary apps shown as games.** With RTSS running, apps that draw with the GPU, such as Quick Share, could open the stats. Now only games do.
+- On the first setup page, "In use now" no longer overlaps "Second-screen dashboard".
+
+Install this version over the one you have. Your settings and layout are kept.
+
 ## 0.1.2
 
 **Check for updates.** There's a new button at the top right of the dashboard. If a newer version is out, press it again to open the download page.
