@@ -541,9 +541,6 @@ impl Setup {
         let x = r.left() + 18.0;
         let mut y = img.bottom() + 26.0;
         text(&p, pos2(x, y), Align2::LEFT_CENTER, title, 21.0, TEXT);
-        if self.s.setup_done && self.s.view == v {
-            text(&p, pos2(r.right() - 18.0, y), Align2::RIGHT_CENTER, "In use now", 14.0, GOOD);
-        }
         let lines: [(&str, Color32); 4] = match v {
             View::Overlay => [
                 ("A slim bar of live stats on your game.", BODY),
@@ -570,6 +567,10 @@ impl Setup {
             y += 24.0;
         }
         let b = Rect::from_min_size(pos2(x, r.bottom() - 52.0), vec2(r.width() - 36.0, 36.0));
+        if self.s.setup_done && self.s.view == v {
+            // Not beside the title: the longest one leaves no room.
+            text(&p, pos2(x, b.top() - 16.0), Align2::LEFT_CENTER, "In use now", 14.0, GOOD);
+        }
         let btn = egui::Button::new(RichText::new(label).size(16.0).strong().color(Color32::BLACK)).fill(accent).corner_radius(CornerRadius::same(8));
         ui.put(b, btn).clicked() || resp.clicked()
     }
