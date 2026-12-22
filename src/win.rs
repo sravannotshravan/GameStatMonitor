@@ -772,7 +772,13 @@ impl Drop for Pipe {
 
 /// Ask a process's main window to close (WM_CLOSE), so it can finish what it is writing.
 pub fn request_close(pid: u32) -> bool {
-    match main_window(pid) {
+    // By title first: with only the overlay showing, the main window is tiny and off screen,
+    // and the largest window would be an overlay.
+    let titled = find_window(crate::ui::TITLE);
+    let mut owner = 0u32;
+    unsafe { GetWindowThreadProcessId(titled, &mut owner) };
+    let h = if !titled.is_null() && owner == pid { Some(titled) } else { main_window(pid) };
+    match h {
         Some(h) => unsafe { PostMessageW(h, WM_CLOSE, 0, 0) != 0 },
         None => false,
     }

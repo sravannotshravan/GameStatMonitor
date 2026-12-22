@@ -136,6 +136,23 @@ pub fn resolve_encoder(setting: &str) -> Option<&'static str> {
     have.iter().copied().find(|e| vendor_of(e) == v).or_else(|| have.first().copied())
 }
 
+/// Encode two seconds of a 1080p60 test pattern and return how many times faster than real time
+/// it ran, or `None` if this encoder does not work here (listed by FFmpeg, but no such GPU).
+pub fn test_encoder(encoder: &str) -> Option<f32> {
+    let start = Instant::now();
+    let ok = Command::new(ffmpeg()?)
+        .args(["-hide_banner", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60", "-t", "2", "-vf", "format=nv12"])
+        .args(encoder_args(encoder, 60, 23))
+        .args(["-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags_no_window()
+        .status()
+        .is_ok_and(|s| s.success());
+    ok.then(|| 2.0 / start.elapsed().as_secs_f32().max(0.01))
+}
+
 /// True when this encoder is on another GPU than the screen, so frames go through system memory.
 pub fn crosses_gpus(encoder: &str) -> bool {
     vendor_of(encoder) != capture_vendor()

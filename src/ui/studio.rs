@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, vec2, Color32, RichText, Vec2};
 
-use super::{App, C_FPS, DIM, GOOD};
+use super::{App, Surface, C_FPS, DIM, GOOD};
 use crate::bench::{self, Summary};
 use crate::export;
 use crate::telemetry;
@@ -95,6 +95,8 @@ pub struct Studio {
     shared: Arc<Mutex<overlay::Shared>>,
     pad: Arc<Mutex<Pad>>,
     pad_active: Arc<AtomicBool>,
+    /// The live overlay was switched on beside an automatic dashboard; not saved.
+    auto_live: bool,
     hk: Hotkeys,
     pub open: bool,
     tab: Tab,
@@ -117,6 +119,10 @@ pub struct Studio {
     pad_win: OvWin,
     windows_alive: bool,
     last_feed: Instant,
+    /// This process owns the hotkeys (the separate settings window does not).
+    hotkeys: bool,
+    /// The settings file as last read or written here, and when that was last checked.
+    file: (Instant, Option<std::time::SystemTime>),
 }
 
 fn hotkey_list(s: &Settings) -> [String; 4] {
@@ -124,7 +130,8 @@ fn hotkey_list(s: &Settings) -> [String; 4] {
 }
 
 impl Studio {
-    pub fn new(ctx: &egui::Context) -> Self {
+    pub fn new(ctx: &egui::Context, hotkeys: bool) -> Self {
+        let file = (Instant::now(), Settings::modified());
         let s = Settings::load();
         let pad_active = Arc::new(AtomicBool::new(false));
         Studio {
@@ -135,7 +142,7 @@ impl Studio {
             })),
             pad: controller::spawn(ctx.clone(), pad_id(), pad_active.clone()),
             pad_active,
-            hk: Hotkeys::spawn(ctx.clone(), hotkey_list(&s)),
+            hk: Hotkeys::spawn(ctx.clone(), if hotkeys { hotkey_list(&s) } else { Default::default() }),
             s,
             open: false,
             tab: Tab::Overlay,
@@ -151,12 +158,39 @@ impl Studio {
             rec_dialog: false,
             recordings: (Instant::now() - Duration::from_secs(60), Vec::new()),
             preview_size: vec2(100.0, 10.0),
+            auto_live: false,
             toast: None,
             error: None,
             stats_win: OvWin::default(),
             pad_win: OvWin::default(),
             windows_alive: false,
             last_feed: Instant::now() - Duration::from_secs(1),
+            hotkeys,
+            file,
+        }
+    }
+
+    fn save(&mut self) {
+        self.s.save();
+        self.file.1 = Settings::modified();
+        if self.hotkeys {
+            self.hk.set(hotkey_list(&self.s));
+        }
+    }
+
+    /// Pick up changes made by the setup or settings window, or by hand.
+    fn reload_if_changed(&mut self) {
+        if self.file.0.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.file.0 = Instant::now();
+        let m = Settings::modified();
+        if m.is_some() && m != self.file.1 {
+            self.file.1 = m;
+            self.s = Settings::load();
+            if self.hotkeys {
+                self.hk.set(hotkey_list(&self.s));
+            }
         }
     }
 
@@ -202,21 +236,24 @@ impl App {
 
     /// Runs every dashboard frame.
     pub(super) fn studio_tick(&mut self, ctx: &egui::Context) {
+        self.studio.reload_if_changed();
         for a in self.studio.hk.take() {
             match a {
+                // Beside an automatic dashboard the live overlay is off; the shortcut adds it for now.
+                Action::ToggleOverlay if self.auto_dashboard() => self.studio.auto_live = !self.studio.auto_live,
                 Action::ToggleOverlay => {
                     self.studio.s.ov_enabled = !self.studio.s.ov_enabled;
-                    self.studio.s.save();
+                    self.studio.save();
                 }
                 Action::ToggleController => {
                     self.studio.s.pad_enabled = !self.studio.s.pad_enabled;
-                    self.studio.s.save();
+                    self.studio.save();
                 }
                 Action::Benchmark => self.bench_toggle(),
                 Action::Record => {
                     if self.studio.rec.is_some() {
                         self.rec_stop();
-                    } else if self.studio.s.rec_ask {
+                    } else if self.studio.s.rec_ask && self.surface == Surface::Dashboard {
                         self.studio.rec_dialog = true;
                         self.studio.toast("Pick the video overlays on the dashboard");
                     } else {
@@ -240,6 +277,11 @@ impl App {
             self.studio.toast = None;
         }
 
+        if self.surface == Surface::Overlay {
+            // No window to show these in; the overlay's one-line message has the result.
+            self.studio.show_result = false;
+            self.studio.rec_dialog = false;
+        }
         if self.studio.open {
             self.settings_window(ctx);
         }
@@ -284,6 +326,7 @@ impl App {
             graph,
             fg,
             gpu_ok: g.ok,
+            gpu_name: if g.in_use { super::short_gpu(&g.name) } else { String::new() },
             gpu_load: g.util,
             gpu_temp: g.temp,
             gpu_power: g.power_w,
@@ -302,7 +345,13 @@ impl App {
         }
     }
 
+    /// The automatic view, currently showing the dashboard: the game screen stays clean.
+    fn auto_dashboard(&self) -> bool {
+        self.surface == Surface::Dashboard && self.studio.s.view == View::Auto
+    }
+
     fn overlays(&mut self, ctx: &egui::Context) {
+        let live = if self.auto_dashboard() { self.studio.auto_live } else { self.studio.s.ov_enabled };
         let s = &self.studio.s;
         let game_hwnd = self.game.as_ref().and_then(|g| g.hwnd);
         let blocked = s.block_with_anticheat && self.game.as_ref().is_some_and(|g| g.features.lock().unwrap().anticheat.is_some());
@@ -310,7 +359,7 @@ impl App {
         let recording = self.studio.rec.is_some();
         // The live overlays on the game screen are optional (off by default); recordings get
         // their overlays afterwards, from the logged timeline.
-        let stats_on = self.game.is_some() && s.ov_enabled && !blocked;
+        let stats_on = self.game.is_some() && live && !blocked;
         let pad_on = self.game.is_some() && s.pad_enabled && !blocked;
         let show_stats = in_front && stats_on;
         let show_pad = in_front && pad_on;
@@ -612,7 +661,7 @@ impl App {
                 });
             });
         if self.studio.s != before {
-            self.studio.s.save();
+            self.studio.save();
         }
         if !open {
             self.studio.rec_dialog = false;
@@ -691,8 +740,7 @@ impl App {
             self.studio.open = false;
         }
         if self.studio.s != before {
-            self.studio.s.save();
-            self.studio.hk.set(hotkey_list(&self.studio.s));
+            self.studio.save();
         }
     }
 
@@ -700,57 +748,21 @@ impl App {
     /// the overlay at its real size, so changes can be judged without a game.
     fn video_preview(&mut self, ui: &mut egui::Ui, actual: Option<bool>) {
         let s = self.studio.s.clone();
-        let w = ui.available_width().min(560.0);
-        let h = w * 9.0 / 16.0;
-        let (rect, _) = ui.allocate_exact_size(vec2(w, h), egui::Sense::hover());
-        let p = ui.painter_at(rect);
-        let ground = rect.top() + h * 0.62;
-        p.rect_filled(egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), ground)), 0.0, Color32::from_rgb(52, 78, 112));
-        p.rect_filled(egui::Rect::from_min_max(egui::pos2(rect.left(), ground), rect.max), 0.0, Color32::from_rgb(44, 58, 40));
-        p.circle_filled(egui::pos2(rect.left() + w * 0.7, rect.top() + h * 0.3), h * 0.09, Color32::from_rgb(250, 214, 140));
-        p.text(rect.center_bottom() - vec2(0.0, 8.0), egui::Align2::CENTER_BOTTOM, "Preview of the recorded video", egui::FontId::proportional(11.0), Color32::from_white_alpha(110));
-        let f = w / 1920.0;
-        let video = win::Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
-        let sample = Stats { preview: true, ..Default::default() };
-        let pad = sample_pad();
-        if s.rec_stats {
-            let mut small = s.clone();
-            small.ov_scale *= f;
-            let size = self.studio.preview_size;
-            let (x, y) = overlay::position(&video, 96, (size.x / f) as i32, (size.y / f) as i32, s.ov_anchor, s.ov_dx, s.ov_dy);
-            let r = egui::Rect::from_min_size(rect.min + vec2(x as f32 * f, y as f32 * f), size);
-            self.studio.preview_size = overlay::draw_stats(&mut ui.new_child(egui::UiBuilder::new().max_rect(r)), &small, &sample);
-        }
-        if s.rec_pad {
-            let mut small = s.clone();
-            small.pad_scale *= f;
-            let size = overlay::PAD_SIZE * small.pad_scale;
-            let (x, y) = overlay::position(&video, 96, (size.x / f) as i32, (size.y / f) as i32, s.pad_anchor, s.pad_dx, s.pad_dy);
-            let r = egui::Rect::from_min_size(rect.min + vec2(x as f32 * f, y as f32 * f), size);
-            overlay::draw_pad(&mut ui.new_child(egui::UiBuilder::new().max_rect(r)), &small, &pad, true);
-        }
-        // Real size (as in a 1080p video).
-        if let Some(stats) = actual {
-            ui.add_space(6.0);
-            ui.label(RichText::new("Actual size in a 1080p video").color(DIM));
-            let size = if stats { self.studio.preview_size / f.max(0.01) } else { overlay::PAD_SIZE * s.pad_scale };
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), size.y.min(420.0) + 8.0), egui::Sense::hover());
-            ui.painter().rect_filled(r, 4.0, Color32::from_rgb(52, 78, 112));
-            let inner = egui::Rect::from_min_size(r.min + vec2(4.0, 4.0), size);
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-            if stats {
-                overlay::draw_stats(&mut child, &s, &sample);
-            } else {
-                overlay::draw_pad(&mut child, &s, &pad, true);
-            }
-        }
-        ui.add_space(8.0);
+        video_preview(ui, &s, &mut self.studio.preview_size, actual);
     }
 
     fn tab_overlay(&mut self, ui: &mut egui::Ui) {
-        hint(ui, "FPS and stats drawn into your recordings, like a benchmark video. Nothing is drawn on the game screen: the overlay is added to the video after the game closes, so it costs the game nothing.");
+        hint(ui, "FPS and stats on your game screen, in your recordings, or both, with the same look. The live overlay is a separate click-through window; recordings get theirs added after the game closes.");
         self.video_preview(ui, Some(true));
+        let ac = self.game.as_ref().and_then(|g| g.features.lock().unwrap().anticheat);
         let s = &mut self.studio.s;
+        ui.checkbox(&mut s.ov_enabled, RichText::new(format!("Show the stats overlay live on the game screen ({})", s.hk_overlay)).strong());
+        if s.view == View::Auto {
+            hint(ui, "With the automatic view it shows when no second screen is connected. Beside the dashboard, use the shortcut to show it.");
+        }
+        if let Some(ac) = ac.filter(|_| s.ov_enabled && s.block_with_anticheat) {
+            ui.colored_label(Color32::from_rgb(250, 176, 5), format!("Hidden in this game: it uses {ac}, and overlays are set to stay off with kernel anti-cheat."));
+        }
         ui.checkbox(&mut s.rec_stats, RichText::new("Add the stats overlay to recordings").strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -763,20 +775,8 @@ impl App {
         ui.add(egui::Slider::new(&mut s.ov_dy, -400.0..=400.0).text("Offset from the edge, up/down"));
         ui.add(egui::Slider::new(&mut s.ov_scale, 0.5..=3.0).text("Size"));
         ui.add_space(6.0);
-        ui.label(RichText::new("Show").strong());
-        egui::Grid::new("ov-items").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
-            for (i, item) in OV_ITEMS.iter().enumerate() {
-                let mut on = s.has(*item);
-                if ui.checkbox(&mut on, item.label()).changed() {
-                    s.set_item(*item, on);
-                }
-                if i % 2 == 1 {
-                    ui.end_row();
-                }
-            }
-        });
-        ui.add_space(8.0);
-        ui.checkbox(&mut s.ov_enabled, "Also show it live on the game screen while playing (off keeps the game screen clean)");
+        ui.label(RichText::new("Stats to show").strong());
+        ui.scope(|ui| stats_list(ui, s));
     }
 
     fn tab_look(&mut self, ui: &mut egui::Ui) {
@@ -1011,6 +1011,7 @@ impl App {
     fn tab_hotkeys(&mut self, ui: &mut egui::Ui) {
         hint(ui, "System-wide hotkeys registered with Windows; the game still receives the keys. Choose a combination no other app uses.");
         let ok = *self.studio.hk.ok.lock().unwrap();
+        let owns = self.studio.hotkeys;
         let s = &mut self.studio.s;
         egui::Grid::new("hk").num_columns(3).spacing([16.0, 8.0]).show(ui, |ui| {
             let rows: [(&str, &mut String); 4] = [
@@ -1026,7 +1027,9 @@ impl App {
                         ui.selectable_value(key, c.to_string(), c);
                     }
                 });
-                if ok[i] {
+                if !owns {
+                    ui.colored_label(DIM, "active while a game runs");
+                } else if ok[i] {
                     ui.colored_label(GOOD, "ready");
                 } else {
                     ui.colored_label(Color32::from_rgb(250, 176, 5), "in use by another app");
@@ -1037,7 +1040,25 @@ impl App {
     }
 
     fn tab_general(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Stats view").strong());
+        ui.horizontal(|ui| {
+            ui.label(self.studio.s.view.label());
+            if ui.button("Change…").clicked() {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).arg("--setup").spawn();
+                }
+                self.studio.open = false;
+            }
+        });
+        ui.add_space(8.0);
         let s = &mut self.studio.s;
+        ui.label(RichText::new("Background watcher").strong());
+        if ui.checkbox(&mut s.watch, "Open by itself when a game starts").changed() {
+            s.save(); // first, so a new watcher reads the new choice
+            crate::autostart::set(s.watch);
+        }
+        hint(ui, super::setup::WATCHER_NOTE);
+        ui.add_space(8.0);
         ui.label(RichText::new("Dashboard screen").strong());
         hint(ui, "The dashboard opens only when there is a second screen, and never on the main screen. A phone or tablet used as a Windows display (GlideX, spacedesk and the like) counts as a screen.");
         let mons = win::monitors();
@@ -1074,7 +1095,77 @@ fn hint(ui: &mut egui::Ui, s: &str) {
 }
 
 /// A 3×3 grid standing for the screen: click a cell to anchor the overlay there.
-fn anchor_picker(ui: &mut egui::Ui, label: &str, a: &mut Anchor) {
+/// The stats list: tick what to show, drag the handle (or use the arrows) to set the order.
+/// Shown stats come first, in the order the overlay draws them.
+pub(super) fn stats_list(ui: &mut egui::Ui, s: &mut Settings) {
+    const ROW: f32 = 27.0;
+    let w = ui.available_width().min(420.0);
+    let top = ui.cursor().top();
+    let shown = s.ov_items.clone();
+    let mut moved = None;
+    let mut toggled = None;
+    let hidden = OV_ITEMS.into_iter().filter(|i| !shown.contains(i));
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for (i, item) in shown.iter().copied().chain(hidden).enumerate() {
+        let on = i < shown.len();
+        let (row, _) = ui.allocate_exact_size(vec2(w, ROW), egui::Sense::hover());
+        let handle = egui::Rect::from_min_size(row.min, vec2(24.0, ROW));
+        if on {
+            let h = ui.interact(handle, ui.id().with(("stat-handle", item.id())), egui::Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
+            if h.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                ui.painter().rect_filled(row, 4.0, C_FPS.gamma_multiply(0.18));
+                if let Some(p) = h.interact_pointer_pos() {
+                    let to = (((p.y - top) / ROW).floor().max(0.0) as usize).min(shown.len() - 1);
+                    if to != i {
+                        moved = Some((i, to));
+                    }
+                }
+            }
+            let c = if h.hovered() || h.dragged() { C_FPS } else { DIM };
+            for d in [-4.0, 0.0, 4.0] {
+                let m = handle.center() + vec2(0.0, d);
+                ui.painter().line_segment([m - vec2(6.0, 0.0), m + vec2(6.0, 0.0)], egui::Stroke::new(1.5, c));
+            }
+        }
+        let mut tick = on;
+        let mid = egui::Rect::from_min_max(row.min + vec2(28.0, 0.0), row.max - vec2(64.0, 0.0));
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(mid).id_salt(("stat", item.id())).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        if c.checkbox(&mut tick, item.label()).changed() {
+            toggled = Some((item, tick));
+        }
+        if on {
+            let end = egui::Rect::from_min_max(egui::pos2(row.right() - 60.0, row.top()), row.max);
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(end).id_salt(("stat-move", item.id())).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            c.spacing_mut().item_spacing.x = 4.0;
+            if arrow(&mut c, i > 0, true).clicked() {
+                moved = Some((i, i - 1));
+            }
+            if arrow(&mut c, i + 1 < shown.len(), false).clicked() {
+                moved = Some((i, i + 1));
+            }
+        }
+    }
+    if let Some((a, b)) = moved {
+        s.move_item(a, b);
+    }
+    if let Some((item, on)) = toggled {
+        s.set_item(item, on);
+    }
+}
+
+/// A small up or down button. Drawn, because the bundled font has no such arrows.
+fn arrow(ui: &mut egui::Ui, enabled: bool, up: bool) -> egui::Response {
+    let r = ui.add_enabled(enabled, egui::Button::new("").min_size(vec2(24.0, 18.0)));
+    let d = if up { -1.0 } else { 1.0 };
+    let c = if enabled { ui.visuals().text_color() } else { DIM.gamma_multiply(0.4) };
+    let m = r.rect.center();
+    let tri = vec![m + vec2(-4.5, -2.5 * d), m + vec2(4.5, -2.5 * d), m + vec2(0.0, 3.0 * d)];
+    ui.painter().add(egui::Shape::convex_polygon(tri, c, egui::Stroke::NONE));
+    r.on_hover_text(if up { "Move earlier" } else { "Move later" })
+}
+
+pub(super) fn anchor_picker(ui: &mut egui::Ui, label: &str, a: &mut Anchor) {
     ui.horizontal(|ui| {
         ui.label(label);
         let (cell, gap) = (16.0, 3.0);
@@ -1117,7 +1208,7 @@ fn sample_pad() -> Pad {
 }
 
 /// A small filled square in a colour, for theme swatches.
-fn swatch(ui: &mut egui::Ui, c: Color32) {
+pub(super) fn swatch(ui: &mut egui::Ui, c: Color32) {
     let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
     ui.painter().rect_filled(r, 3.0, c);
 }
@@ -1182,4 +1273,58 @@ fn history_table(ui: &mut egui::Ui, h: &[Summary]) {
 
 fn open_folder(p: &std::path::Path) {
     let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+}
+
+/// Draw `s` as it will look in a 1080p picture; `actual` adds the stats (true) or controller
+/// (false) overlay at real size below. `preview_size` remembers the bar's size between frames.
+pub(super) fn video_preview(ui: &mut egui::Ui, s: &Settings, preview_size: &mut Vec2, actual: Option<bool>) {
+    let w = ui.available_width().min(560.0);
+    let h = w * 9.0 / 16.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let ground = rect.top() + h * 0.62;
+    p.rect_filled(egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), ground)), 0.0, Color32::from_rgb(52, 78, 112));
+    p.rect_filled(egui::Rect::from_min_max(egui::pos2(rect.left(), ground), rect.max), 0.0, Color32::from_rgb(44, 58, 40));
+    p.circle_filled(egui::pos2(rect.left() + w * 0.7, rect.top() + h * 0.3), h * 0.09, Color32::from_rgb(250, 214, 140));
+    p.text(rect.center_bottom() - vec2(0.0, 8.0), egui::Align2::CENTER_BOTTOM, "Preview of the recorded video", egui::FontId::proportional(11.0), Color32::from_white_alpha(110));
+    let f = w / 1920.0;
+    let video = win::Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
+    let sample = Stats { preview: true, gpu_power: 95.0, gpu_clock: 2370.0, latency: Some(18.4), frametime: Some(6.9), clock: "20:45".into(), ..Default::default() };
+    let pad = sample_pad();
+    if s.rec_stats {
+        let mut small = s.clone();
+        small.ov_scale *= f;
+        let size = *preview_size;
+        let (x, y) = overlay::position(&video, 96, (size.x / f) as i32, (size.y / f) as i32, s.ov_anchor, s.ov_dx, s.ov_dy);
+        let r = egui::Rect::from_min_size(rect.min + vec2(x as f32 * f, y as f32 * f), size);
+        *preview_size = overlay::draw_stats(&mut ui.new_child(egui::UiBuilder::new().max_rect(r)), &small, &sample);
+    }
+    if s.rec_pad {
+        let mut small = s.clone();
+        small.pad_scale *= f;
+        let size = overlay::PAD_SIZE * small.pad_scale;
+        let (x, y) = overlay::position(&video, 96, (size.x / f) as i32, (size.y / f) as i32, s.pad_anchor, s.pad_dx, s.pad_dy);
+        let r = egui::Rect::from_min_size(rect.min + vec2(x as f32 * f, y as f32 * f), size);
+        overlay::draw_pad(&mut ui.new_child(egui::UiBuilder::new().max_rect(r)), &small, &pad, true);
+    }
+    // Real size (as in a 1080p video).
+    if let Some(stats) = actual {
+        ui.add_space(6.0);
+        let full = if stats { *preview_size / f.max(0.01) } else { overlay::PAD_SIZE * s.pad_scale };
+        // A long bar is shrunk to fit, so every stat can be seen.
+        let z = if stats { ((ui.available_width() - 8.0) / full.x.max(1.0)).min(1.0) } else { 1.0 };
+        let size = full * z;
+        ui.label(RichText::new(if z < 1.0 { "Close-up (shrunk to fit)" } else { "Actual size in a 1080p video" }).color(DIM));
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), size.y.min(420.0) + 8.0), egui::Sense::hover());
+        ui.painter().rect_filled(r, 4.0, Color32::from_rgb(52, 78, 112));
+        let inner = egui::Rect::from_min_size(r.min + vec2(4.0, 4.0), size);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+        if stats {
+            let fit = Settings { ov_scale: s.ov_scale * z, ..s.clone() };
+            overlay::draw_stats(&mut child, &fit, &sample);
+        } else {
+            overlay::draw_pad(&mut child, &s, &pad, true);
+        }
+    }
+    ui.add_space(8.0);
 }

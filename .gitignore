@@ -6,3 +6,5 @@
 layout.txt
 settings.txt
 /benchmarks/
+*.tmp
+*.log

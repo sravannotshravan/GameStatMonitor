@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,10 @@ use crate::win::wide;
 
 #[derive(Clone, Default)]
 pub struct GpuSample {
+    /// Full sensor readings (NVML). Without them only the game's load and VRAM are known.
     pub ok: bool,
+    /// The game was measured to run on this GPU; otherwise it is just the first one found.
+    pub in_use: bool,
     pub name: String,
     pub util: f32,
     pub mem_ctrl: f32,
@@ -34,18 +38,38 @@ pub struct GpuSample {
     pub limits: String,
 }
 
-pub fn spawn_gpu_poller() -> Arc<Mutex<GpuSample>> {
+/// Reads the GPU the process in `pid` runs on (0 = no game yet).
+pub fn spawn_gpu_poller(pid: Arc<AtomicU32>) -> Arc<Mutex<GpuSample>> {
     let shared = Arc::new(Mutex::new(GpuSample::default()));
     let out = shared.clone();
+    let active = crate::gpus::spawn_watch(pid);
     std::thread::spawn(move || {
         crate::win::background_thread();
         use nvml_wrapper::Nvml;
         use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
-        let Ok(nvml) = Nvml::init() else { return };
-        let Ok(dev) = nvml.device_by_index(0) else { return };
-        let name = dev.name().unwrap_or_else(|_| "NVIDIA GPU".into());
+        let nvml = Nvml::init().ok();
+        let devs: Vec<_> = nvml
+            .iter()
+            .flat_map(|n| (0..n.device_count().unwrap_or(0)).filter_map(|i| n.device_by_index(i).ok()))
+            .map(|d| (d.name().unwrap_or_else(|_| "NVIDIA GPU".into()), d))
+            .collect();
+        let first = if devs.is_empty() { crate::gpus::adapters().first().map(|a| a.name.clone()) } else { None };
         loop {
-            let mut s = GpuSample { ok: true, name: name.clone(), ..Default::default() };
+            let on = active.lock().unwrap().clone();
+            // The game's own card; before a game is measured, the first one.
+            let found = match &on {
+                Some(u) => devs.iter().find(|(n, _)| *n == u.name),
+                None => devs.first(),
+            };
+            let Some((name, dev)) = found else {
+                *out.lock().unwrap() = match on {
+                    Some(u) => GpuSample { in_use: true, name: u.name, util: u.load, vram_used_gb: u.vram_gb, vram_total_gb: u.vram_total_gb, ..Default::default() },
+                    None => GpuSample { name: first.clone().unwrap_or_default(), ..Default::default() },
+                };
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            };
+            let mut s = GpuSample { ok: true, in_use: on.is_some(), name: name.clone(), ..Default::default() };
             if let Ok(u) = dev.utilization_rates() {
                 s.util = u.gpu as f32;
                 s.mem_ctrl = u.memory as f32;
@@ -61,7 +85,7 @@ pub fn spawn_gpu_poller() -> Arc<Mutex<GpuSample>> {
             s.power_limit_w = dev.enforced_power_limit().unwrap_or(0) as f32 / 1000.0;
             s.fan_pct = dev.fan_speed(0).ok().map(|f| f as f32);
             s.pstate = dev.performance_state().map(|p| pstate_name(&format!("{p:?}"))).unwrap_or_default();
-            s.limits = throttle_text(&dev);
+            s.limits = throttle_text(dev);
             *out.lock().unwrap() = s;
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -280,6 +304,8 @@ pub struct Frame {
 #[derive(Default)]
 pub struct PmState {
     pub running: bool,
+    /// Windows refused the trace session PresentMon needs. A kernel anti-cheat can cause this.
+    pub denied: bool,
     pub tool: String,
     pub runtime: String,
     pub present_mode: String,
@@ -296,14 +322,14 @@ pub struct PresentMon {
 }
 
 fn presentmon_candidates() -> Vec<PathBuf> {
-    [
+    // A copy next to this app wins over the ones that GPU software installs.
+    let own = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("PresentMon.exe")));
+    own.into_iter().chain([
         r"C:\Program Files\AMD\CNext\CNext\PresentMon-x64.exe",
         r"C:\Program Files\Intel\PresentMon\PresentMonConsoleApplication\PresentMon-2.3.0-x64.exe",
         r"C:\Program Files\NVIDIA Corporation\FrameView\bin\PresentMon_x64.exe",
         r"C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe",
-    ]
-    .iter()
-    .map(PathBuf::from)
+    ].map(PathBuf::from))
     .filter(|p| p.exists())
     .collect()
 }
@@ -317,7 +343,7 @@ impl PresentMon {
         std::thread::spawn(move || {
             use std::sync::atomic::Ordering;
             while !sp.load(Ordering::Relaxed) {
-                for exe in presentmon_candidates() {
+                'tools: for exe in presentmon_candidates() {
                     for frame_type in [true, false] {
                         if sp.load(Ordering::Relaxed) || !crate::win::process_alive(pid) {
                             return;
@@ -325,13 +351,30 @@ impl PresentMon {
                         if run_one(&exe, pid, frame_type, &st, &ch, &sp) {
                             return; // ran fine until the game or we stopped
                         }
+                        if st.lock().unwrap().denied {
+                            break 'tools; // the refusal is system-wide: another PresentMon won't help
+                        }
                     }
                 }
-                std::thread::sleep(Duration::from_secs(5));
+                let wait = if st.lock().unwrap().denied { 60 } else { 5 };
+                for _ in 0..wait {
+                    if sp.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             }
         });
         PresentMon { state, child, stop }
     }
+}
+
+/// Does PresentMon's error output say that Windows refused the trace session?
+fn trace_denied(stderr: &str) -> bool {
+    stderr.lines().any(|l| {
+        let l = l.to_lowercase();
+        l.starts_with("error") && l.contains("trace session") && l.contains("access denied")
+    })
 }
 
 /// Returns true when this PresentMon produced data (so don't fall back to another one).
@@ -357,14 +400,22 @@ fn run_one(
     if frame_type {
         cmd.arg("--track_frame_type");
     }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null()).creation_flags(0x0800_0000 | 0x0000_4000); // no window, below-normal priority
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null()).creation_flags(0x0800_0000 | 0x0000_4000); // no window, below-normal priority
     let Ok(mut c) = cmd.spawn() else { return false };
     crate::win::tie_child_to_us(&c);
     let stdout = c.stdout.take().unwrap();
+    // Drained on its own thread so a chatty PresentMon can't block on a full pipe.
+    let mut stderr = c.stderr.take().unwrap();
+    let errors = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stderr, &mut b);
+        String::from_utf8_lossy(&b).into_owned()
+    });
     *ch.lock().unwrap() = Some(c);
     let mut lines = BufReader::new(stdout).lines();
     let Some(Ok(header)) = lines.next() else {
         kill(ch);
+        st.lock().unwrap().denied = errors.join().is_ok_and(|e| trace_denied(&e));
         return false;
     };
     let cols: Vec<String> = header.split(',').map(|s| s.trim().to_string()).collect();
@@ -384,6 +435,7 @@ fn run_one(
     {
         let mut s = st.lock().unwrap();
         s.running = true;
+        s.denied = false;
         s.tool = exe.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     }
     let num = |v: &Vec<&str>, i: Option<usize>| -> Option<f32> {
@@ -702,6 +754,15 @@ mod tests {
             .flat_map(|_| pattern.iter().copied())
             .map(|(ft, gpu)| Frame { at: now, frametime: ft, displayed: None, gpu_busy: Some(gpu), cpu_busy: None, latency: None, frame_type: None })
             .collect()
+    }
+
+    #[test]
+    fn recognises_a_refused_trace() {
+        // PresentMon's own output with Apex Legends running; the warning alone is harmless.
+        let warning = "warning: PresentMon requires elevated privilege in order to query processes that are\n";
+        assert!(!trace_denied(warning));
+        assert!(trace_denied(&format!("{warning}error: failed to start trace session: access denied.\r\n")));
+        assert!(!trace_denied(""));
     }
 
     #[test]

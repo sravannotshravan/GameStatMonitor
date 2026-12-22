@@ -26,6 +26,8 @@ pub struct Stats {
     /// (mode name, rendered fps), when frame generation is running.
     pub fg: Option<(String, f32)>,
     pub gpu_ok: bool,
+    /// Short name of the GPU the game runs on; empty until it is known.
+    pub gpu_name: String,
     pub gpu_load: f32,
     pub gpu_temp: f32,
     pub gpu_power: f32,
@@ -255,8 +257,12 @@ fn entries(s: &Settings, st: &Stats) -> Vec<Entry> {
             }
             OvItem::Graph => {}
             OvItem::Gpu => {
-                let v = if st.gpu_ok || sample { format!("{gl:.0}% {gt:.0}°C") } else { "--".into() };
+                let v = if st.gpu_ok || sample { format!("{gl:.0}% {gt:.0}°C") } else if gl > 0.0 { format!("{gl:.0}%") } else { "--".into() };
                 out.push(Entry { frac: Some(gl / 100.0), ..e("GPU", pal.cat(0), v, pal.heat(gt, 80.0, 87.0), "100% 100°C") });
+            }
+            OvItem::GpuName => {
+                let v = if sample { "RTX 4060" } else if st.gpu_name.is_empty() { "--" } else { &st.gpu_name };
+                out.push(e("", t.label, v.to_string(), pal.cat(0), "RTX 4060"));
             }
             OvItem::GpuPower => out.push(e("PWR", pal.cat(3), format!("{:.0} W", st.gpu_power), t.text, "000 W")),
             OvItem::GpuClock => out.push(e("CLK", pal.cat(0), format!("{:.0} MHz", st.gpu_clock), t.text, "0000 MHz")),
@@ -324,6 +330,15 @@ fn sparkline(p: &egui::Painter, r: Rect, data: &[f32], color: Color32) {
     p.add(Shape::line(pts, Stroke::new(1.5, color)));
 }
 
+/// How many entries come before the frame-time graph in the user's order. Counted from what is
+/// drawn, since some stats are skipped when they have nothing to show.
+fn graph_slot(s: &Settings, st: &Stats) -> usize {
+    let mut before = s.clone();
+    let n = s.ov_items.iter().position(|i| *i == OvItem::Graph).unwrap_or(s.ov_items.len());
+    before.ov_items.truncate(n);
+    entries(&before, st).len()
+}
+
 /// Draw the stats overlay and return the size it needs, in points.
 pub fn draw_stats(ui: &mut egui::Ui, s: &Settings, st: &Stats) -> Vec2 {
     let p = ui.painter().clone();
@@ -339,25 +354,27 @@ pub fn draw_stats(ui: &mut egui::Ui, s: &Settings, st: &Stats) -> Vec2 {
     let pad = 7.0 * k;
     let es = entries(s, st);
     let graph = s.has(OvItem::Graph);
+    let gi = graph_slot(s, st);
     let origin = ui.max_rect().min;
 
     // Measure first, then draw the background under everything.
     let mut size;
     let mut rows: Vec<(Rect, usize)> = Vec::new();
-    let graph_rect: Option<Rect>;
+    let mut graph_rect: Option<Rect> = None;
     match s.ov_style {
         OverlayStyle::Bar => {
             let h = 22.0 * k;
             let mut x = pad;
-            for (i, e) in es.iter().enumerate() {
+            for i in 0..=es.len() {
+                if graph && i == gi {
+                    graph_rect = Some(Rect::from_min_size(pos2(x, 4.0 * k), vec2(gw, h - 8.0 * k)));
+                    x += gw + 12.0 * k;
+                }
+                let Some(e) = es.get(i) else { break };
                 let lw = if e.label.is_empty() { 0.0 } else { width(&p, &e.label, &lf) + 4.0 * k };
                 let vw = width(&p, &e.value, &vf).max(width(&p, e.template, &vf));
                 rows.push((Rect::from_min_size(pos2(x, 0.0), vec2(lw + vw, h)), i));
                 x += lw + vw + 12.0 * k;
-            }
-            graph_rect = graph.then(|| Rect::from_min_size(pos2(x, 4.0 * k), vec2(gw, h - 8.0 * k)));
-            if graph {
-                x += gw + 12.0 * k;
             }
             size = vec2((x - 12.0 * k + pad).max(40.0 * k), h);
         }
@@ -365,16 +382,19 @@ pub fn draw_stats(ui: &mut egui::Ui, s: &Settings, st: &Stats) -> Vec2 {
             let rh = if bars { 23.0 } else { 19.0 } * k;
             let lw = es.iter().map(|e| width(&p, &e.label, &lf)).fold(0.0, f32::max);
             let vw = es.iter().map(|e| width(&p, &e.value, &vf).max(width(&p, e.template, &vf))).fold(0.0, f32::max);
-            let w = pad * 2.0 + lw + 14.0 * k + vw;
-            for i in 0..es.len() {
-                rows.push((Rect::from_min_size(pos2(pad, pad * 0.6 + i as f32 * rh), vec2(w - pad * 2.0, rh)), i));
+            let w = (pad * 2.0 + lw + 14.0 * k + vw).max(if graph { gw + pad * 2.0 } else { 0.0 });
+            let mut y = pad * 0.6;
+            for i in 0..=es.len() {
+                if graph && i == gi {
+                    graph_rect = Some(Rect::from_min_size(pos2(pad, y + pad * 0.3), vec2(w - pad * 2.0, 34.0 * k)));
+                    y += 34.0 * k + pad * 0.6;
+                }
+                if i < es.len() {
+                    rows.push((Rect::from_min_size(pos2(pad, y), vec2(w - pad * 2.0, rh)), i));
+                    y += rh;
+                }
             }
-            let mut h = pad * 1.2 + es.len() as f32 * rh;
-            let w = w.max(if graph { gw + pad * 2.0 } else { 0.0 });
-            graph_rect = graph.then(|| Rect::from_min_size(pos2(pad, h), vec2(w - pad * 2.0, 34.0 * k)));
-            if graph {
-                h += 34.0 * k + pad * 0.6;
-            }
+            let h = y + pad * 0.6;
             size = vec2(w, h);
         }
     }
@@ -603,6 +623,16 @@ mod tests {
     use super::*;
     use crate::settings::Anchor;
     use crate::win::Rect as R;
+
+    #[test]
+    fn graph_follows_the_list_order() {
+        let mut s = Settings::default();
+        let st = Stats { fps: Some(60.0), ..Default::default() };
+        s.ov_items = vec![OvItem::Graph, OvItem::Fps, OvItem::Ram];
+        assert_eq!(graph_slot(&s, &st), 0);
+        s.move_item(0, 1);
+        assert_eq!(graph_slot(&s, &st), entries(&Settings { ov_items: vec![OvItem::Fps], ..s.clone() }, &st).len());
+    }
 
     #[test]
     fn anchors_place_inside_the_monitor() {

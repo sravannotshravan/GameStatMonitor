@@ -1,6 +1,7 @@
 //! The dark, full-screen stats dashboard for the second screen.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,13 +9,27 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, Networks, RefreshKind, System};
 
 use crate::game::{self, Features, GameInfo};
+use crate::gpus::Brand;
 use crate::layout::{Layout, Pane};
 use crate::sources::{self, GpuSample, PresentMon};
 use crate::win;
 
+pub mod setup;
 mod studio;
 
 pub const TITLE: &str = "Game Stat Monitor";
+const SETTINGS_TITLE: &str = "Game Stat Monitor settings";
+
+/// What this process shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Surface {
+    /// The dashboard, full screen on the second screen.
+    Dashboard,
+    /// Only the overlays; the main window stays tiny and off screen.
+    Overlay,
+    /// Only the settings page, in a normal window.
+    Settings,
+}
 
 const BG: Color32 = Color32::from_rgb(8, 10, 13);
 const PANEL: Color32 = Color32::from_rgb(17, 20, 25);
@@ -76,10 +91,16 @@ struct Game {
 }
 
 pub struct App {
+    surface: Surface,
     fixed_pid: Option<u32>,
     game: Option<Game>,
     last_detect: Instant,
     gpu: Arc<Mutex<GpuSample>>,
+    /// Tells the GPU poller which process to follow; 0 = none.
+    gpu_pid: Arc<AtomicU32>,
+    gpu_name: String,
+    cpu_name: String,
+    logos: Logos,
     thermal: Arc<Mutex<Vec<(String, f32)>>>,
     sys: System,
     nets: Networks,
@@ -115,17 +136,24 @@ pub struct App {
 }
 
 impl App {
-    fn new(fixed_pid: Option<u32>, ctx: &egui::Context) -> Self {
+    fn new(fixed_pid: Option<u32>, surface: Surface, ctx: &egui::Context) -> Self {
         let sys = System::new_with_specifics(
             RefreshKind::nothing().with_cpu(CpuRefreshKind::everything()).with_memory(MemoryRefreshKind::everything()),
         )
         .unwrap_or_else(|_| System::new().expect("sysinfo"));
         let lhm = sources::spawn_lhm_poller();
+        let gpu_pid = Arc::new(AtomicU32::new(0));
+        let cpu_name = sys.cpus().first().map(|c| c.brand().trim().to_string()).unwrap_or_default();
         App {
+            surface,
             fixed_pid,
             game: None,
             last_detect: Instant::now() - Duration::from_secs(10),
-            gpu: sources::spawn_gpu_poller(),
+            gpu: sources::spawn_gpu_poller(gpu_pid.clone()),
+            gpu_pid,
+            gpu_name: String::new(),
+            cpu_name,
+            logos: Logos::new(ctx),
             thermal: sources::spawn_thermal_poller(lhm.clone()),
             lhm,
             sys,
@@ -157,15 +185,22 @@ impl App {
             editing: false,
             dragging: None,
             close_now: false,
-            studio: studio::Studio::new(ctx),
+            studio: studio::Studio::new(ctx, surface != Surface::Settings),
         }
     }
 
     fn place(&mut self) {
+        if self.surface == Surface::Settings {
+            return;
+        }
         if self.my_hwnd == 0 {
             self.my_hwnd = win::find_window(TITLE) as isize;
         }
         if self.my_hwnd == 0 {
+            return;
+        }
+        if self.surface == Surface::Overlay {
+            win::fix_overlay_style(self.my_hwnd as _); // keeps it out of Alt+Tab
             return;
         }
         if self.placed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
@@ -255,6 +290,7 @@ impl App {
         self.ab_temps = ab.as_deref().map(sources::afterburner_temps).unwrap_or_default();
 
         let gpid = self.game.as_ref().map(|g| g.info.pid);
+        self.gpu_pid.store(gpid.unwrap_or(0), Ordering::Relaxed);
         let app = gpid.and_then(|p| rtss?.iter().find(|a| a.pid == p).cloned());
         self.rtss_fps = app.as_ref().map(|a| a.fps).filter(|f| *f > 0.0);
         self.rtss_ft = app.as_ref().map(|a| a.frametime_ms).filter(|f| *f > 0.0);
@@ -295,6 +331,11 @@ impl App {
         let cpu_t = self.cpu_temp().map(|t| t.0).unwrap_or(0.0);
         let acpi = self.acpi_temp().unwrap_or(0.0);
         let h = &mut self.h;
+        if self.gpu_name != g.name {
+            // The game runs on another GPU: don't join two cards' readings in one line.
+            self.gpu_name = g.name.clone();
+            (h.gpu, h.gpu_temp, h.gpu_power, h.gpu_clock, h.vram) = Default::default();
+        }
         h.fps.push(fps);
         h.gpu.push(g.util);
         h.gpu_temp.push(g.temp);
@@ -340,7 +381,12 @@ impl App {
     }
 }
 
-pub fn run(fixed_pid: Option<u32>, open_settings: Option<String>) {
+/// The window and taskbar icon.
+fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("bundled icon")
+}
+
+pub fn run(fixed_pid: Option<u32>, open_settings: Option<String>, surface: Surface) {
     let mon = win::target_monitor();
     let (pos, size) = match &mon {
         Some(m) => {
@@ -349,16 +395,21 @@ pub fn run(fixed_pid: Option<u32>, open_settings: Option<String>) {
         }
         None => ([100.0, 100.0], [1280.0, 800.0]),
     };
-    let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_decorations(false)
-            .with_position(pos)
-            .with_inner_size(size)
-            .with_active(false)
-            .with_resizable(false)
-            // Lets the overlay windows be see-through; the dashboard paints its own background.
+    let base = egui::ViewportBuilder::default().with_icon(app_icon()).with_title(TITLE).with_decorations(false).with_active(false).with_resizable(false);
+    let viewport = match surface {
+        // Transparent lets the overlay windows be see-through; the dashboard paints its own background.
+        Surface::Dashboard => base.with_position(pos).with_inner_size(size).with_transparent(true),
+        Surface::Overlay => base
+            .with_position([-20000.0, -20000.0])
+            .with_inner_size([64.0, 64.0])
+            .with_taskbar(false)
+            .with_mouse_passthrough(true)
             .with_transparent(true),
+        Surface::Settings => egui::ViewportBuilder::default().with_icon(app_icon()).with_title(SETTINGS_TITLE).with_inner_size([820.0, 620.0]).with_min_inner_size([560.0, 420.0]),
+    };
+    let opts = eframe::NativeOptions {
+        viewport,
+        centered: surface == Surface::Settings,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -372,8 +423,8 @@ pub fn run(fixed_pid: Option<u32>, open_settings: Option<String>) {
             v.extreme_bg_color = BG;
             v.window_stroke = Stroke::new(1.0, EDGE);
             cc.egui_ctx.set_visuals(v);
-            let mut app = App::new(fixed_pid, &cc.egui_ctx);
-            if let Some(tab) = &open_settings {
+            let mut app = App::new(fixed_pid, surface, &cc.egui_ctx);
+            if let Some(tab) = open_settings.as_deref().or((surface == Surface::Settings).then_some("overlay")) {
                 app.studio.open_tab(tab);
             }
             Ok(Box::new(app))
@@ -400,11 +451,24 @@ impl eframe::App for App {
         if self.last_sample.elapsed() >= Duration::from_millis(250) {
             let rtss = sources::read_rtss();
             self.studio_before_game_check();
-            self.update_game(&ctx, rtss.as_deref());
+            if self.surface != Surface::Settings {
+                self.update_game(&ctx, rtss.as_deref());
+            }
             self.sample(rtss.as_deref());
             self.bench_sample();
         }
         ctx.request_repaint_after(Duration::from_millis(if self.editing || self.studio.busy() { 16 } else { 250 }));
+
+        if self.surface != Surface::Dashboard {
+            if self.surface == Surface::Settings {
+                ui.painter().rect_filled(ui.max_rect(), CornerRadius::ZERO, BG);
+            }
+            self.studio_tick(&ctx);
+            if self.surface == Surface::Settings && !self.studio.open {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
 
         let mut preview_rect: Option<Rect> = None;
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG)).show(ui, |ui| {
@@ -709,17 +773,29 @@ const SUB: f32 = 2.4; // subtitle row height
 /// Draws the common frame: icon + title on the left, optional value + unit on the right of the
 /// title row, an optional subtitle row. Returns the content rect below.
 fn pane_frame(p: &egui::Painter, r: Rect, u: f32, ic: Icon, color: Color32, title: &str, value: Option<(&str, &str, Color32)>, sub: Option<&str>) -> Rect {
+    pane_frame_logo(p, r, u, ic, None, color, title, value, sub)
+}
+
+/// `pane_frame` with a brand's logo in place of the icon, when there is one.
+#[allow(clippy::too_many_arguments)]
+fn pane_frame_logo(p: &egui::Painter, r: Rect, u: f32, ic: Icon, logo: Option<&Logo>, color: Color32, title: &str, value: Option<(&str, &str, Color32)>, sub: Option<&str>) -> Rect {
     panel(p, r, u);
     let ip = r.shrink(u * PAD);
     let mid = ip.top() + u * HEAD * 0.5;
-    icon(p, ic, pos2(ip.left() + u * 1.0, mid), u * 2.0, color);
+    let indent = match logo {
+        Some(l) => l.draw(p, pos2(ip.left(), mid), u) + u * 0.9,
+        None => {
+            icon(p, ic, pos2(ip.left() + u * 1.0, mid), u * 2.0, color);
+            u * 2.6
+        }
+    };
     let mut title_right = ip.right();
     if let Some((v, unit, vc)) = value {
         let ur = text(p, pos2(ip.right(), mid + u * 0.3), Align2::RIGHT_CENTER, unit, u * 1.5, DIM);
         let vr = mono(p, pos2(ur.left() - u * 0.4, mid), Align2::RIGHT_CENTER, v, u * 3.2, vc);
         title_right = vr.left() - u;
     }
-    text_fit(p, pos2(ip.left() + u * 2.6, mid), Align2::LEFT_CENTER, &title.to_uppercase(), u * 1.6, DIM, title_right - ip.left() - u * 2.6);
+    text_fit(p, pos2(ip.left() + indent, mid), Align2::LEFT_CENTER, &title.to_uppercase(), u * 1.6, DIM, title_right - ip.left() - indent);
     let mut top = ip.top() + u * HEAD;
     if let Some(s) = sub {
         text_fit(p, pos2(ip.left(), top + u * SUB * 0.5), Align2::LEFT_CENTER, s, u * 1.5, FAINT_TEXT, ip.width());
@@ -732,6 +808,7 @@ const FAINT_TEXT: Color32 = Color32::from_rgb(98, 106, 118);
 
 struct Tile<'a> {
     icon: Icon,
+    logo: Option<&'a Logo>,
     title: &'a str,
     value: String,
     unit: &'a str,
@@ -744,7 +821,7 @@ struct Tile<'a> {
 }
 
 fn tile(p: &egui::Painter, r: Rect, u: f32, t: Tile) {
-    let mut gr = pane_frame(p, r, u, t.icon, t.color, t.title, Some((&t.value, t.unit, t.value_color.unwrap_or(TEXT))), Some(&t.sub));
+    let mut gr = pane_frame_logo(p, r, u, t.icon, t.logo, t.color, t.title, Some((&t.value, t.unit, t.value_color.unwrap_or(TEXT))), Some(&t.sub));
     if let Some(cores) = t.cores.filter(|c| !c.is_empty()) {
         let strip = Rect::from_min_size(gr.min, vec2(gr.width(), u * 1.8));
         let bw = strip.width() / cores.len() as f32;
@@ -922,22 +999,29 @@ impl App {
         let g = self.gpu.lock().unwrap().clone();
         let na = || "--".to_string();
         let h = &self.h;
-        let base = |icon, title, value, unit, sub, color, series, max| Tile { icon, title, value, unit, sub, color, value_color: None, series, max, cores: None };
+        let base = |icon, title, value, unit, sub, color, series, max| Tile { icon, logo: None, title, value, unit, sub, color, value_color: None, series, max, cores: None };
         match pane {
             Pane::Fps => self.draw_fps(p, r, u),
             Pane::FrameTime => self.draw_frametime(p, r, u),
             Pane::Preview => self.draw_preview_frame(p, r, u),
             Pane::Temps => self.draw_temps(p, r, u, &g),
-            Pane::GpuLoad => tile(p, r, u, base(
-                Icon::Gpu,
-                "GPU load",
-                format!("{:.0}", g.util),
-                "%",
-                format!("{} · {:.0} MHz · {}", short_gpu(&g.name), g.clock_mhz, g.pstate),
-                C_GPU,
-                vec![(&h.gpu.0, C_GPU)],
-                100.0,
-            )),
+            Pane::GpuLoad => {
+                let on = if g.in_use { "In use: " } else { "" };
+                let more = if g.ok { format!(" · {:.0} MHz · {}", g.clock_mhz, g.pstate) } else { " · this game's load".into() };
+                tile(p, r, u, Tile {
+                    logo: self.logos.get(Brand::of(&g.name)),
+                    ..base(
+                        Icon::Gpu,
+                        "GPU load",
+                        if g.ok || g.in_use { format!("{:.0}", g.util) } else { na() },
+                        "%",
+                        if g.name.is_empty() { "No graphics card found".into() } else { format!("{on}{}{}", short_gpu(&g.name), if g.ok || g.in_use { more } else { String::new() }) },
+                        C_GPU,
+                        vec![(&h.gpu.0, C_GPU)],
+                        100.0,
+                    )
+                })
+            }
             Pane::GpuTemp => tile(p, r, u, Tile {
                 value_color: g.ok.then(|| heat(g.temp, 75.0, 85.0)),
                 ..base(
@@ -945,11 +1029,11 @@ impl App {
                     "GPU temperature",
                     if g.ok { format!("{:.0}", g.temp) } else { na() },
                     "°C",
-                    format!(
-                        "Fan {} · limits: {}",
-                        g.fan_pct.map(|f| format!("{f:.0}%")).unwrap_or_else(|| "n/a".into()),
-                        if g.limits.is_empty() { "--" } else { &g.limits }
-                    ),
+                    if g.ok {
+                        format!("Fan {} · limits: {}", g.fan_pct.map(|f| format!("{f:.0}%")).unwrap_or_else(|| "n/a".into()), if g.limits.is_empty() { "--" } else { &g.limits })
+                    } else {
+                        no_sensor(&g)
+                    },
                     C_GPU,
                     vec![(&h.gpu_temp.0, C_GPU)],
                     100.0,
@@ -957,12 +1041,13 @@ impl App {
             }),
             Pane::CpuLoad => tile(p, r, u, Tile {
                 cores: Some(&self.cores),
+                logo: self.logos.get(Brand::of(&self.cpu_name)),
                 ..base(
                     Icon::Cpu,
                     "CPU load",
                     format!("{:.0}", h.cpu.0.back().copied().unwrap_or(0.0)),
                     "%",
-                    format!("{} threads · {:.2} GHz · game {:.0}%", self.cores.len(), self.cpu_freq as f32 / 1000.0, self.game_cpu),
+                    format!("{} · {:.2} GHz · game {:.0}%", short_cpu(&self.cpu_name, self.cores.len()), self.cpu_freq as f32 / 1000.0, self.game_cpu),
                     C_CPU,
                     vec![(&h.cpu.0, C_CPU)],
                     100.0,
@@ -991,7 +1076,7 @@ impl App {
                         "VRAM",
                         format!("{:.1}", g.vram_used_gb),
                         "GB",
-                        format!("{:.0}% of {:.0} GB · memory {:.0} MHz", pct, g.vram_total_gb, g.mem_clock_mhz),
+                        if g.ok { format!("{:.0}% of {:.0} GB · memory {:.0} MHz", pct, g.vram_total_gb, g.mem_clock_mhz) } else { format!("Used by this game · {:.0} GB available", g.vram_total_gb) },
                         C_MEM,
                         vec![(&h.vram.0, C_MEM)],
                         g.vram_total_gb.max(1.0),
@@ -1017,9 +1102,9 @@ impl App {
             Pane::GpuPower => tile(p, r, u, base(
                 Icon::Power,
                 "GPU power",
-                format!("{:.0}", g.power_w),
+                if g.ok { format!("{:.0}", g.power_w) } else { na() },
                 "W",
-                format!("{:.0}% of {:.0} W limit", g.power_w / g.power_limit_w.max(1.0) * 100.0, g.power_limit_w),
+                if g.ok { format!("{:.0}% of {:.0} W limit", g.power_w / g.power_limit_w.max(1.0) * 100.0, g.power_limit_w) } else { no_sensor(&g) },
                 C_PWR,
                 vec![(&h.gpu_power.0, C_PWR)],
                 g.power_limit_w.max(10.0),
@@ -1037,9 +1122,9 @@ impl App {
             Pane::GpuClock => tile(p, r, u, base(
                 Icon::Clock,
                 "GPU clock",
-                format!("{:.0}", g.clock_mhz),
+                if g.ok { format!("{:.0}", g.clock_mhz) } else { na() },
                 "MHz",
-                format!("{} · memory controller {:.0}%", g.pstate, g.mem_ctrl),
+                if g.ok { format!("{} · memory controller {:.0}%", g.pstate, g.mem_ctrl) } else { no_sensor(&g) },
                 C_GPU,
                 vec![(&h.gpu_clock.0, C_GPU)],
                 h.gpu_clock.max().max(500.0) * 1.1,
@@ -1061,7 +1146,16 @@ impl App {
         let stats = self.fps_stats();
         let fps = stats.map(|s| s.0).or(self.rtss_fps);
         let cr = pane_frame(p, r, u, Icon::Gauge, C_FPS, "Frames per second", None, None);
-        let src = if stats.is_some() { "PresentMon" } else if self.rtss_fps.is_some() { "RTSS" } else { "waiting for frames" };
+        let denied = self.game.as_ref().is_some_and(|g| g.pm.state.lock().unwrap().denied);
+        let src = if stats.is_some() {
+            "PresentMon"
+        } else if self.rtss_fps.is_some() {
+            "RTSS"
+        } else if denied {
+            "PresentMon: access denied"
+        } else {
+            "waiting for frames"
+        };
         let mode = self.game.as_ref().zip(self.fg()).map(|(g, s)| fg_mode_name(&g.features.lock().unwrap(), &s));
         title_note(p, r, u, &mode.map(|m| format!("{m} · {src}")).unwrap_or_else(|| src.to_string()));
 
@@ -1073,6 +1167,17 @@ impl App {
                 let fr = mono(p, pos2(cr.left() - u * 0.3, cr.center().y), Align2::LEFT_CENTER, format!("{f:.0}"), big, fps_color(f));
                 let unit = if fg.is_some() { "fps shown" } else { "fps" };
                 text(p, pos2(fr.right() + u * 0.6, fr.bottom() - big * 0.2), Align2::LEFT_BOTTOM, unit, u * 1.8, DIM);
+            }
+            None if denied => {
+                let max_w = split - cr.left() - u;
+                let y = cr.center().y;
+                text_fit(p, pos2(cr.left(), y - u * 0.2), Align2::LEFT_BOTTOM, "FPS capture blocked", u * 2.0, TEXT, max_w);
+                let ac = self.game.as_ref().and_then(|g| g.features.lock().unwrap().anticheat);
+                let why = ac.map(|a| format!("Anti-cheat: {a}")).unwrap_or_else(|| "Windows refused access".into());
+                text_fit(p, pos2(cr.left(), y + u * 0.2), Align2::LEFT_TOP, &why, u * 1.5, DIM, max_w);
+                // RTSS counts frames its own way, and anti-cheat makers allow it in some games.
+                let tip = if self.rtss_on { "RTSS is running but can't see this game" } else { "Try MSI Afterburner with RTSS 7.3.6+" };
+                text_fit(p, pos2(cr.left(), y + u * 2.2), Align2::LEFT_TOP, tip, u * 1.5, DIM, max_w);
             }
             None => {
                 text(p, pos2(cr.left(), cr.center().y), Align2::LEFT_CENTER, "No frames yet", u * 2.4, FAINT);
@@ -1376,8 +1481,74 @@ fn fg_mode_name(f: &Features, s: &sources::FgSplit) -> String {
     format!("Frame Gen ON · {x}{}", if s.tagged { "" } else { " (est.)" })
 }
 
+/// `NVIDIA GeForce RTX 4060 Laptop GPU` -> `RTX 4060 Laptop`, `AMD Radeon(TM) 890M Graphics` -> `Radeon 890M`
 fn short_gpu(name: &str) -> String {
-    name.replace("NVIDIA ", "").replace("GeForce ", "").replace(" Laptop GPU", " Laptop")
+    ["NVIDIA ", "GeForce ", "AMD ", "Intel(R) ", "(TM)", "(R)"]
+        .iter()
+        .fold(name.to_string(), |n, w| n.replace(w, ""))
+        .replace(" Laptop GPU", " Laptop")
+        .trim_end_matches(" Graphics")
+        .to_string()
+}
+
+/// `AMD Ryzen AI 9 HX 370 w/ Radeon 890M` -> `Ryzen AI 9 HX 370`; the thread count if unnamed.
+fn short_cpu(name: &str, threads: usize) -> String {
+    let n = ["AMD ", "Intel(R) ", "(TM)", "(R)", " CPU", " Processor"].iter().fold(name.to_string(), |n, w| n.replace(w, ""));
+    let n = n.split('@').next().unwrap_or("").split(" w/").next().unwrap_or("").split(" with ").next().unwrap_or("");
+    let n = n.split_once(" Gen ").map(|(_, n)| n).unwrap_or(n).trim();
+    if n.is_empty() { format!("{threads} threads") } else { n.to_string() }
+}
+
+fn no_sensor(g: &GpuSample) -> String {
+    match g.name.is_empty() {
+        true => "No graphics card found".into(),
+        false => format!("No sensor for the {} yet", short_gpu(&g.name)),
+    }
+}
+
+/// A brand's mark in its own colours, for a dark background.
+struct Logo {
+    tex: egui::TextureHandle,
+    /// Width in layout units, chosen so the three look equally heavy.
+    width: f32,
+}
+
+impl Logo {
+    /// Draws it with its left edge at `at`, vertically centred; returns the width.
+    fn draw(&self, p: &egui::Painter, at: Pos2, u: f32) -> f32 {
+        let (w, s) = (self.width * u, self.tex.size_vec2());
+        let r = Rect::from_center_size(pos2(at.x + w * 0.5, at.y), vec2(w, w * s.y / s.x));
+        p.image(self.tex.id(), r, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        w
+    }
+}
+
+struct Logos([Logo; 3]);
+
+impl Logos {
+    fn new(ctx: &egui::Context) -> Logos {
+        let load = |name: &str, png: &[u8], width| {
+            let i = eframe::icon_data::from_png_bytes(png).expect("bundled logo");
+            let img = egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba);
+            // Drawn far smaller than the file, so it needs mipmaps to stay smooth.
+            let opts = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+            Logo { tex: ctx.load_texture(name, img, opts), width }
+        };
+        Logos([
+            load("logo-nvidia", include_bytes!("../assets/logos/nvidia.png"), 8.6),
+            load("logo-amd", include_bytes!("../assets/logos/amd.png"), 4.8),
+            load("logo-intel", include_bytes!("../assets/logos/intel.png"), 3.9),
+        ])
+    }
+
+    fn get(&self, b: Brand) -> Option<&Logo> {
+        match b {
+            Brand::Nvidia => Some(&self.0[0]),
+            Brand::Amd => Some(&self.0[1]),
+            Brand::Intel => Some(&self.0[2]),
+            Brand::Other => None,
+        }
+    }
 }
 
 fn local_time() -> String {
@@ -1394,6 +1565,17 @@ mod tests {
 
     fn split(m: f32, tagged: bool) -> sources::FgSplit {
         sources::FgSplit { base: 54.0, generated: 54.0 * (m - 1.0), multiplier: m, tagged, base_gpu_ms: None }
+    }
+
+    #[test]
+    fn short_hardware_names() {
+        assert_eq!(short_gpu("NVIDIA GeForce RTX 4060 Laptop GPU"), "RTX 4060 Laptop");
+        assert_eq!(short_gpu("AMD Radeon(TM) 890M Graphics"), "Radeon 890M");
+        assert_eq!(short_gpu("Intel(R) Arc(TM) A770 Graphics"), "Arc A770");
+        assert_eq!(short_cpu("AMD Ryzen AI 9 HX 370 w/ Radeon 890M", 24), "Ryzen AI 9 HX 370");
+        assert_eq!(short_cpu("13th Gen Intel(R) Core(TM) i7-13700K", 24), "Core i7-13700K");
+        assert_eq!(short_cpu("Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz", 12), "Core i7-9750H");
+        assert_eq!(short_cpu("", 8), "8 threads");
     }
 
     #[test]

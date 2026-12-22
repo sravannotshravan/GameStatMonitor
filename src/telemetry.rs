@@ -26,7 +26,7 @@ fn stats_line(t: f64, s: &Stats) -> String {
     let (fg_name, fg_base) = s.fg.clone().map(|(n, b)| (n.replace('\t', " "), format!("{b:.1}"))).unwrap_or_default();
     let graph: Vec<String> = s.graph.iter().map(|v| format!("{v:.1}")).collect();
     format!(
-        "S\t{t:.3}\t{}\t{}\t{}\t{}\t{fg_name}\t{fg_base}\t{}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.2}\t{:.2}\t{:.0}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\n",
+        "S\t{t:.3}\t{}\t{}\t{}\t{}\t{fg_name}\t{fg_base}\t{}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.2}\t{:.2}\t{:.0}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\n",
         o(s.fps),
         o(s.low1),
         o(s.low01),
@@ -44,13 +44,14 @@ fn stats_line(t: f64, s: &Stats) -> String {
         s.ram_total,
         o(s.latency),
         s.clock,
-        graph.join(",")
+        graph.join(","),
+        s.gpu_name.replace('\t', " ")
     )
 }
 
 fn parse_stats(f: &[&str]) -> Option<(f64, Stats)> {
     // S, t, fps, 1%, 0.1%, frame time, fg name, fg base, gpu ok, gpu load, gpu temp, power,
-    // clock, vram, vram total, cpu, cpu temp, ram, ram total, latency, time of day, graph
+    // clock, vram, vram total, cpu, cpu temp, ram, ram total, latency, time of day, graph, GPU name (newer files)
     if f.len() < 22 {
         return None;
     }
@@ -78,6 +79,7 @@ fn parse_stats(f: &[&str]) -> Option<(f64, Stats)> {
             ram_total: z(18),
             latency: n(19),
             clock: f[20].to_string(),
+            gpu_name: f.get(22).map(|s| s.to_string()).unwrap_or_default(),
             graph: f[21].split(',').filter_map(|v| v.parse().ok()).collect(),
             ..Default::default()
         },
@@ -260,7 +262,7 @@ mod tests {
 
     #[test]
     fn timeline_round_trip() {
-        let s = Stats { fps: Some(143.6), low1: Some(98.0), fg: Some(("DLSS MFG ×4".into(), 36.0)), gpu_ok: true, gpu_load: 64.0, cpu_temp: Some(78.0), clock: "02:11".into(), graph: vec![6.9, 7.1, 15.0], ..Default::default() };
+        let s = Stats { fps: Some(143.6), low1: Some(98.0), fg: Some(("DLSS MFG ×4".into(), 36.0)), gpu_ok: true, gpu_name: "RTX 4060".into(), gpu_load: 64.0, cpu_temp: Some(78.0), clock: "02:11".into(), graph: vec![6.9, 7.1, 15.0], ..Default::default() };
         let pressed = Pad { connected: true, buttons: crate::controller::A, ..Default::default() };
         let idle = Pad { connected: true, ..Default::default() };
         let text = format!(
@@ -277,7 +279,7 @@ mod tests {
         let (_, st) = tl.stats_at(0.0).unwrap();
         assert_eq!(st.fps, Some(143.6));
         assert_eq!(st.fg.as_ref().unwrap().0, "DLSS MFG ×4");
-        assert_eq!(st.graph, vec![6.9, 7.1, 15.0]);
+        assert_eq!((st.graph.clone(), st.gpu_name.as_str()), (vec![6.9, 7.1, 15.0], "RTX 4060"));
         assert!(tl.stats_at(-0.4).is_none());
         // A pressed at log 1.0 (video 0.5), released at log 1.5 (video 1.0).
         assert!(tl.pad_at(0.6, 0).0.down(crate::controller::A));

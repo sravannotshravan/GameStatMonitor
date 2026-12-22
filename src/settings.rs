@@ -74,6 +74,36 @@ impl Anchor {
     }
 }
 
+/// Where the stats are shown while a game runs; chosen in the setup window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum View {
+    /// The full dashboard on a second screen.
+    Dashboard,
+    /// Only the overlay on the game's screen; needs no second screen.
+    Overlay,
+    /// The dashboard while a second screen is connected, otherwise the overlay.
+    Auto,
+}
+
+impl View {
+    /// What to show right now: never `Auto`.
+    pub fn resolve(self, second_screen: bool) -> View {
+        match self {
+            View::Auto if second_screen => View::Dashboard,
+            View::Auto => View::Overlay,
+            v => v,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            View::Dashboard => "Second-screen dashboard",
+            View::Overlay => "On-screen overlay",
+            View::Auto => "Automatic: dashboard with a second screen, overlay without",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OverlayStyle {
     /// One compact line, like a status bar.
@@ -97,6 +127,7 @@ pub enum OvItem {
     FrameGen,
     Graph,
     Gpu,
+    GpuName,
     GpuPower,
     GpuClock,
     Vram,
@@ -106,13 +137,14 @@ pub enum OvItem {
     Clock,
 }
 
-pub const OV_ITEMS: [OvItem; 13] = [
+pub const OV_ITEMS: [OvItem; 14] = [
     OvItem::Fps,
     OvItem::Lows,
     OvItem::FrameTime,
     OvItem::FrameGen,
     OvItem::Graph,
     OvItem::Gpu,
+    OvItem::GpuName,
     OvItem::GpuPower,
     OvItem::GpuClock,
     OvItem::Vram,
@@ -131,6 +163,7 @@ impl OvItem {
             OvItem::FrameGen => "framegen",
             OvItem::Graph => "graph",
             OvItem::Gpu => "gpu",
+            OvItem::GpuName => "gpu_name",
             OvItem::GpuPower => "gpu_power",
             OvItem::GpuClock => "gpu_clock",
             OvItem::Vram => "vram",
@@ -145,14 +178,15 @@ impl OvItem {
             OvItem::Fps => "FPS",
             OvItem::Lows => "1% and 0.1% lows",
             OvItem::FrameTime => "Frame time",
-            OvItem::FrameGen => "Frame generation (base fps, multiplier)",
+            OvItem::FrameGen => "Frame generation",
             OvItem::Graph => "Frame-time graph",
             OvItem::Gpu => "GPU load and temperature",
+            OvItem::GpuName => "Graphics card in use",
             OvItem::GpuPower => "GPU power",
             OvItem::GpuClock => "GPU clock",
-            OvItem::Vram => "VRAM",
+            OvItem::Vram => "Graphics memory (VRAM)",
             OvItem::Cpu => "CPU load and temperature",
-            OvItem::Ram => "System RAM",
+            OvItem::Ram => "Memory (RAM)",
             OvItem::Latency => "Display latency",
             OvItem::Clock => "Time of day",
         }
@@ -188,6 +222,11 @@ pub const FPS_CHOICES: [u32; 4] = [30, 60, 120, 144];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    pub view: View,
+    /// The setup window has been answered (or closed).
+    pub setup_done: bool,
+    /// Keep the background watcher running, so stats open when a game starts.
+    pub watch: bool,
     // Stats overlay. Drawn into recordings (rec_stats) after the session; `ov_enabled` also
     // shows it live on the game screen.
     pub ov_enabled: bool,
@@ -253,6 +292,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            view: View::Dashboard,
+            setup_done: false,
+            watch: true,
             ov_enabled: false,
             ov_anchor: Anchor::TopLeft,
             ov_dx: 12.0,
@@ -261,7 +303,7 @@ impl Default for Settings {
             ov_opacity: 0.95,
             ov_bg: 0.45,
             ov_style: OverlayStyle::Bar,
-            ov_items: vec![OvItem::Fps, OvItem::Lows, OvItem::FrameGen, OvItem::Gpu, OvItem::Cpu, OvItem::Vram],
+            ov_items: vec![OvItem::Fps, OvItem::Lows, OvItem::FrameGen, OvItem::Gpu, OvItem::Cpu, OvItem::Vram, OvItem::Ram],
             ov_theme: "midnight".into(),
             ov_accent: None,
             ov_bars: false,
@@ -325,6 +367,13 @@ impl Settings {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
             match k {
+                "view" => s.view = match v {
+                    "overlay" => View::Overlay,
+                    "auto" => View::Auto,
+                    _ => View::Dashboard,
+                },
+                "setup_done" => s.setup_done = b(v),
+                "watch" => s.watch = b(v),
                 "overlay.enabled" => s.ov_enabled = b(v),
                 "overlay.anchor" => s.ov_anchor = Anchor::from_id(v).unwrap_or(s.ov_anchor),
                 "overlay.offset_x" => s.ov_dx = f(v, s.ov_dx, -2000.0, 2000.0),
@@ -333,7 +382,12 @@ impl Settings {
                 "overlay.opacity" => s.ov_opacity = f(v, s.ov_opacity, 0.1, 1.0),
                 "overlay.background" => s.ov_bg = f(v, s.ov_bg, 0.0, 1.0),
                 "overlay.style" => s.ov_style = if v == "panel" { OverlayStyle::Panel } else { OverlayStyle::Bar },
-                "overlay.items" => s.ov_items = v.split(',').filter_map(|i| OvItem::from_id(i.trim())).collect(),
+                "overlay.items" => {
+                    s.ov_items.clear();
+                    for i in v.split(',').filter_map(|i| OvItem::from_id(i.trim())) {
+                        s.set_item(i, true); // skips repeats
+                    }
+                }
                 "controller.enabled" => s.pad_enabled = b(v),
                 "controller.anchor" => s.pad_anchor = Anchor::from_id(v).unwrap_or(s.pad_anchor),
                 "controller.offset_x" => s.pad_dx = f(v, s.pad_dx, -2000.0, 2000.0),
@@ -374,6 +428,14 @@ impl Settings {
         let items: Vec<&str> = self.ov_items.iter().map(|i| i.id()).collect();
         let mut t = String::from("# Game Stat Monitor settings. Edited by the dashboard; safe to edit by hand.\n");
         let mut kv = |k: &str, v: String| t += &format!("{k} = {v}\n");
+        kv("view", match self.view {
+            View::Overlay => "overlay",
+            View::Auto => "auto",
+            View::Dashboard => "dashboard",
+        }
+        .into());
+        kv("setup_done", b(self.setup_done).into());
+        kv("watch", b(self.watch).into());
         kv("overlay.enabled", b(self.ov_enabled).into());
         kv("overlay.anchor", self.ov_anchor.id().into());
         kv("overlay.offset_x", format!("{:.0}", self.ov_dx));
@@ -416,7 +478,30 @@ impl Settings {
     }
 
     pub fn save(&self) {
-        let _ = std::fs::write(path(), self.to_text());
+        // Written beside the file and renamed over it: the watcher and other windows read it
+        // while running and must never see it half written.
+        let tmp = path().with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, self.to_text()).and_then(|_| std::fs::rename(&tmp, path())).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// When the settings file last changed, to pick up edits made by another window.
+    pub fn modified() -> Option<std::time::SystemTime> {
+        std::fs::metadata(path()).and_then(|m| m.modified()).ok()
+    }
+
+    /// Apply the setup window's choice.
+    pub fn choose(&mut self, v: View) {
+        // The overlay is the whole point of overlay mode; going back to the dashboard restores
+        // the clean game screen unless the live overlay was already on beside a dashboard.
+        if v != View::Dashboard {
+            self.ov_enabled = true;
+        } else if self.view != View::Dashboard {
+            self.ov_enabled = false;
+        }
+        self.view = v;
+        self.setup_done = true;
     }
 
     pub fn has(&self, item: OvItem) -> bool {
@@ -424,10 +509,16 @@ impl Settings {
     }
 
     /// Show or hide an overlay item, keeping the canonical order.
+    pub fn move_item(&mut self, from: usize, to: usize) {
+        if from < self.ov_items.len() {
+            let i = self.ov_items.remove(from);
+            self.ov_items.insert(to.min(self.ov_items.len()), i);
+        }
+    }
+
     pub fn set_item(&mut self, item: OvItem, on: bool) {
         if on && !self.has(item) {
-            self.ov_items.push(item);
-            self.ov_items.sort_by_key(|i| OV_ITEMS.iter().position(|o| o == i));
+            self.ov_items.push(item); // last; the list's order is the user's
         } else if !on {
             self.ov_items.retain(|i| *i != item);
         }
@@ -460,6 +551,50 @@ mod tests {
         assert_eq!(back.ov_accent, Some([255, 0, 128]));
         assert_eq!(back.ov_theme, "neon");
         assert_eq!(back.rec_encoder, "av1_nvenc");
+    }
+
+    #[test]
+    fn stat_order_is_kept() {
+        let mut s = Settings::default();
+        assert!(s.has(OvItem::Ram));
+        s.ov_items = vec![OvItem::Fps, OvItem::Gpu, OvItem::Cpu];
+        s.set_item(OvItem::Ram, true);
+        s.move_item(3, 0);
+        s.set_item(OvItem::Gpu, false);
+        let want = [OvItem::Ram, OvItem::Fps, OvItem::Cpu];
+        assert_eq!(s.ov_items, want);
+        assert_eq!(Settings::parse(&s.to_text()).ov_items, want);
+        assert_eq!(Settings::parse("overlay.items = ram,fps,ram,bogus").ov_items, [OvItem::Ram, OvItem::Fps]);
+        s.move_item(9, 0); // out of range: ignored
+        assert_eq!(s.ov_items, want);
+    }
+
+    #[test]
+    fn setup_choice_is_saved() {
+        let mut s = Settings::default();
+        assert!(!s.setup_done && s.watch && s.view == View::Dashboard);
+        s.choose(View::Overlay);
+        s.watch = false;
+        let mut back = Settings::parse(&s.to_text());
+        assert!(back.setup_done && !back.watch && back.ov_enabled && back.view == View::Overlay);
+        back.choose(View::Dashboard);
+        assert!(!back.ov_enabled && back.view == View::Dashboard);
+        // Choosing the dashboard again keeps a live overlay switched on beside it.
+        back.ov_enabled = true;
+        back.choose(View::Dashboard);
+        assert!(back.ov_enabled);
+    }
+
+    #[test]
+    fn auto_view_follows_the_second_screen() {
+        assert_eq!((View::Auto.resolve(true), View::Auto.resolve(false)), (View::Dashboard, View::Overlay));
+        assert_eq!((View::Overlay.resolve(true), View::Dashboard.resolve(false)), (View::Overlay, View::Dashboard));
+        let mut s = Settings::default();
+        s.choose(View::Auto);
+        let mut back = Settings::parse(&s.to_text());
+        assert!(back.view == View::Auto && back.ov_enabled);
+        back.choose(View::Dashboard);
+        assert!(!back.ov_enabled);
     }
 
     #[test]
