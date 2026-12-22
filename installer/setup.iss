@@ -25,7 +25,12 @@ OutputBaseFilename=GameStatMonitor-Setup-{#AppVersion}
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
-WizardStyle=modern
+; Dark with the app's logo, like the setup questions that follow.
+WizardStyle=modern dark
+WizardImageFile=welcome.png
+WizardSmallImageFile=..\assets\icon.png
+DisableWelcomePage=no
+DisableReadyPage=yes
 Compression=lzma2
 SolidCompression=yes
 ; The app's own processes are stopped in the code below.

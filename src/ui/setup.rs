@@ -66,6 +66,7 @@ struct Setup {
     detected: Arc<std::sync::atomic::AtomicBool>,
     overlay_img: TextureHandle,
     dash_img: TextureHandle,
+    logo: TextureHandle,
     second: bool,
     checked: Instant,
     done: Option<View>,
@@ -74,7 +75,9 @@ struct Setup {
 fn load_image(ctx: &egui::Context, name: &str, png: &[u8]) -> TextureHandle {
     let d = eframe::icon_data::from_png_bytes(png).expect("bundled image");
     let img = egui::ColorImage::from_rgba_unmultiplied([d.width as usize, d.height as usize], &d.rgba);
-    ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
+    // The logo is drawn far smaller than its file; mipmaps keep it smooth.
+    let opts = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+    ctx.load_texture(name, img, opts)
 }
 
 pub fn run() {
@@ -120,6 +123,7 @@ pub fn run() {
                 detected,
                 overlay_img: load_image(&cc.egui_ctx, "setup-overlay", include_bytes!("../../assets/overlay.png")),
                 dash_img: load_image(&cc.egui_ctx, "setup-dashboard", include_bytes!("../../assets/dashboard.png")),
+                logo: load_image(&cc.egui_ctx, "setup-logo", include_bytes!("../../assets/icon.png")),
                 second: win::target_monitor().is_some(),
                 checked: Instant::now(),
                 done: None,
@@ -254,11 +258,17 @@ impl Setup {
 
     fn choose(&mut self, ui: &mut egui::Ui, full: Rect) {
         let p = ui.painter().clone();
-        text(&p, pos2(full.center().x, full.top() + 78.0), Align2::CENTER_CENTER, "Where do you want your stats?", 28.0, TEXT);
-        text(&p, pos2(full.center().x, full.top() + 107.0), Align2::CENTER_CENTER, "You can change this any time in Settings, on the General tab.", 15.0, BODY);
+        // Logo and name, centred as one line.
+        let (side, y) = (44.0, full.top() + 78.0);
+        let name = p.layout_no_wrap("Game Stat Monitor".into(), egui::FontId::proportional(24.0), TEXT);
+        let x = full.center().x - (side + 12.0 + name.size().x) / 2.0;
+        p.image(self.logo.id(), Rect::from_min_size(pos2(x, y - side / 2.0), vec2(side, side)), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        p.galley(pos2(x + side + 12.0, y - name.size().y / 2.0), name, TEXT);
+        text(&p, pos2(full.center().x, full.top() + 126.0), Align2::CENTER_CENTER, "Where do you want your stats?", 26.0, TEXT);
+        text(&p, pos2(full.center().x, full.top() + 154.0), Align2::CENTER_CENTER, "You can change this any time in Settings, on the General tab.", 15.0, BODY);
         let (m, gap) = (24.0, 20.0);
         let w = (full.width() - m * 2.0 - gap * 2.0) / 3.0;
-        let top = full.top() + 128.0;
+        let top = full.top() + 176.0;
         let h = full.bottom() - top - 16.0;
         for (i, v) in [View::Overlay, View::Auto, View::Dashboard].into_iter().enumerate() {
             let r = Rect::from_min_size(pos2(full.left() + m + i as f32 * (w + gap), top), vec2(w, h));

@@ -987,8 +987,7 @@ impl App {
                 }
             }
             None => {
-                lp.rect_stroke(ir.shrink(u * 0.3), CornerRadius::same(u as u8), Stroke::new(1.0, EDGE), StrokeKind::Inside);
-                icon(&lp, Icon::Gauge, ir.center(), u * 3.0, FAINT);
+                self.logos.app.draw(&lp, pos2(ir.left(), mid), ir.width() / self.logos.app.width);
                 text(&lp, pos2(x0, mid - u * 1.6), Align2::LEFT_CENTER, "Waiting for a game…", u * 3.0, TEXT);
                 text(&lp, pos2(x0, mid + u * 1.6), Align2::LEFT_CENTER, "Start a game in fullscreen or borderless; it is picked up automatically.", u * 1.5, FAINT_TEXT);
             }
@@ -1523,7 +1522,11 @@ impl Logo {
     }
 }
 
-struct Logos([Logo; 3]);
+struct Logos {
+    brands: [Logo; 3],
+    /// This app's own.
+    app: Logo,
+}
 
 impl Logos {
     fn new(ctx: &egui::Context) -> Logos {
@@ -1534,18 +1537,19 @@ impl Logos {
             let opts = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
             Logo { tex: ctx.load_texture(name, img, opts), width }
         };
-        Logos([
+        let brands = [
             load("logo-nvidia", include_bytes!("../assets/logos/nvidia.png"), 8.6),
             load("logo-amd", include_bytes!("../assets/logos/amd.png"), 4.8),
             load("logo-intel", include_bytes!("../assets/logos/intel.png"), 3.9),
-        ])
+        ];
+        Logos { brands, app: load("logo-app", include_bytes!("../assets/icon.png"), 5.0) }
     }
 
     fn get(&self, b: Brand) -> Option<&Logo> {
         match b {
-            Brand::Nvidia => Some(&self.0[0]),
-            Brand::Amd => Some(&self.0[1]),
-            Brand::Intel => Some(&self.0[2]),
+            Brand::Nvidia => Some(&self.brands[0]),
+            Brand::Amd => Some(&self.brands[1]),
+            Brand::Intel => Some(&self.brands[2]),
             Brand::Other => None,
         }
     }

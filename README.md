@@ -35,7 +35,14 @@
 - **Benchmarks:** timed runs with average FPS, lows and stutters, saved as CSV.
 - **Step-by-step setup** on first run, with live previews.
 
-Pick where your stats go in the setup:
+## Three ways to see your stats
+
+| On-screen overlay | Automatic | Second-screen dashboard |
+| :---: | :---: | :---: |
+| ![A bar of stats on top of the game](docs/view-overlay.png) | ![Overlay and dashboard, split by a slanted line](docs/view-auto.png) | ![A desk with the dashboard on a second screen](docs/view-dashboard.png) |
+| A slim bar on your game. Works with one screen. | The dashboard with a second screen, the overlay without. | Full screen, away from your game. |
+
+You choose in the setup, and can change it any time:
 
 ![The first setup page: overlay, automatic or dashboard](docs/setup.png)
 
@@ -54,8 +61,12 @@ The GPU tile shows which card is working, here an RTX 4060 and then a Radeon 890
 
 1. Download `GameStatMonitor-Setup-<version>.exe` from the [Releases page](https://github.com/sravannotshravan/GameStatMonitor/releases) and run it. It doesn't need admin rights. If there's no release yet, [build it yourself](#build-it-yourself).
 2. The installer isn't code-signed, so Windows SmartScreen may warn about an unknown publisher.
-3. Answer the setup questions: overlay, dashboard or automatic, and whether to keep the background watcher running.
-4. Start a game. If you turned the watcher off, open Game Stat Monitor from the Start menu first.
+3. Follow the installer. When it finishes, the setup opens by itself.
+
+   <img src="docs/installer.png" width="480" alt="The installer's first page">
+
+4. Answer the setup questions: overlay, dashboard or automatic, and whether to keep the background watcher running.
+5. Start a game. If you turned the watcher off, open Game Stat Monitor from the Start menu first.
 
 To remove the app, go to **Settings > Apps > Installed apps**. Uninstalling asks whether to delete your settings and benchmark results too.
 
@@ -137,7 +148,7 @@ This project was written with help from Claude (Anthropic).
 
 The code is under the [MIT licence](LICENSE). These pictures are not covered by it:
 
-- `assets/overlay.png`, and the game shown in `assets/dashboard.png`: a screenshot of Black Mesa, © Crowbar Collective.
+- `assets/overlay.png`, and the game shown in `assets/dashboard.png` and the setup pictures in `docs/`: a screenshot of Black Mesa, © Crowbar Collective.
 - `assets/dashboard.png`: the author's desk photo, restyled with an AI image generator (Google Gemini), with the screens added afterwards. The numbers are examples.
 - `docs/dashboard.png` shows Minecraft's name only. Minecraft is a trademark of Microsoft.
 - `assets/logos/`: the NVIDIA, AMD and Intel logos are trademarks of their owners, redrawn here only to show whose hardware is in your PC.

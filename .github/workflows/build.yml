@@ -21,7 +21,8 @@ jobs:
         with:
           name: GameStatMonitor-Setup
           path: target/installer/*.exe
-  # Pushing a tag such as v0.1.0 makes a draft release with the installer attached.
+  # Pushing a tag such as v0.1.0 makes a draft release with the installer attached. If the
+  # release already exists, only its installer is replaced.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: windows
@@ -32,6 +33,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: GameStatMonitor-Setup
-      - run: gh release create "$GITHUB_REF_NAME" *.exe --draft --generate-notes --repo "$GITHUB_REPOSITORY"
+      - run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" *.exe --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" *.exe --draft --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
