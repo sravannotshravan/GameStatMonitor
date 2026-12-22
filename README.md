@@ -78,7 +78,7 @@ If you leave it on, a small watcher starts with Windows and opens your stats whe
 
 - It takes no screenshots and works completely offline.
 - It never changes your games or reads their memory. It does look at a game's program file to recognise it.
-- It used about 12 MB of memory and 0.1% of one processor core when measured on the author's PC.
+- It used about 20 MB of memory and at most 0.1% of one processor core when measured on the author's PC.
 
 You can turn it off in the setup, or in Settings on the General tab. Then open the app yourself before you play. In overlay mode, opening the app starts the watcher until you sign out.
 

@@ -16,7 +16,7 @@ use crate::win;
 const TITLE: &str = "Game Stat Monitor setup";
 const SIZE: Vec2 = vec2(1080.0, 636.0);
 /// What the watcher does and doesn't do; keep it true when changing `watcher.rs`.
-pub(super) const WATCHER_NOTE: &str = "The watcher only checks every 2 seconds whether the window in front is a game. It takes no screenshots, works completely offline, and never changes your games or reads their memory. It uses about 12 MB of memory and almost no processor time.";
+pub(super) const WATCHER_NOTE: &str = "The watcher only checks every 2 seconds whether the window in front is a game. It takes no screenshots, works completely offline, and never changes your games or reads their memory. It uses about 20 MB of memory and almost no processor time.";
 const WARN: Color32 = Color32::from_rgb(250, 176, 5);
 const BODY: Color32 = Color32::from_rgb(178, 186, 198);
 
