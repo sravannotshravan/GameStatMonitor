@@ -119,8 +119,8 @@ Still stuck? [Open an issue](https://github.com/sravannotshravan/GameStatMonitor
 
 ## Roadmap
 
-- **macOS version.** The interface, settings and benchmarks should carry over. Sensors, game detection, overlays and recording need Mac versions. FPS is the open question, because macOS has no direct match for PresentMon.
 - **Phone app.** Use your phone or tablet as the second screen, with live stats sent from your PC over your home Wi-Fi. It would be optional and off by default, so the app stays offline unless you turn it on.
+- **macOS version.** The interface, settings and benchmarks should carry over. Sensors, game detection, overlays and recording need Mac versions. FPS is the open question, because macOS has no direct match for PresentMon. It also needs testing on a real Mac, so help is welcome.
 - Temperature, power and clock for AMD and Intel GPUs.
 - Confirm which anti-cheat games work with RTSS.
 
