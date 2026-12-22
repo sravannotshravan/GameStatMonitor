@@ -103,7 +103,7 @@ For FPS in those games, we recommend [MSI Afterburner](https://www.msi.com/Landi
 2. Start RTSS before the game.
 3. This app reads FPS from RTSS automatically.
 
-This doesn't get around anti-cheat. RTSS loads into the game, and each anti-cheat decides whether to allow it. Check your game's rules first, and close RTSS if the game complains. We haven't confirmed every game, including Apex.
+This doesn't get around anti-cheat. RTSS loads into the game, and each anti-cheat decides whether to allow it. Check your game's rules first, and close RTSS if the game complains. FPS through RTSS 7.3.7 worked in Apex Legends (EA Javelin) on the author's PC. Other games, including those with Ricochet, haven't been tested.
 
 ## Something not working?
 
@@ -122,7 +122,7 @@ Still stuck? [Open an issue](https://github.com/sravannotshravan/GameStatMonitor
 - **Phone app.** Use your phone or tablet as the second screen, with live stats sent from your PC over your home Wi-Fi. It would be optional and off by default, so the app stays offline unless you turn it on.
 - **macOS version.** The interface, settings and benchmarks should carry over. Sensors, game detection, overlays and recording need Mac versions. FPS is the open question, because macOS has no direct match for PresentMon. It also needs testing on a real Mac, so help is welcome.
 - Temperature, power and clock for AMD and Intel GPUs.
-- Confirm which anti-cheat games work with RTSS.
+- Test more anti-cheat games with RTSS. Apex Legends works so far.
 
 ## Build it yourself
 
