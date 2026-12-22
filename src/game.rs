@@ -16,6 +16,7 @@ const NOT_GAMES: &[&str] = &[
     "slack.exe", "zoom.exe", "windowsterminal.exe", "powershell.exe", "pwsh.exe", "cmd.exe",
     "radeonsoftware.exe", "amdrsserv.exe", "frameview_x64.exe", "armourycrate.exe", "glidex.exe",
     "whatsapp.exe", "telegram.exe", "notepad.exe", "photos.exe", "mspaint.exe", "lossless scaling.exe",
+    "nearby_share.exe", "nearby_share_launcher.exe", "wallpaper32.exe", "wallpaper64.exe", "webwallpaper32.exe",
     "losslessscaling.exe", "devenv.exe", "rider64.exe", "idea64.exe", "blender.exe", "unity.exe",
 ];
 
@@ -84,13 +85,14 @@ pub fn detect(rtss: Option<&[RtssApp]>) -> Option<u32> {
             if is_excluded(&path) {
                 continue;
             }
-            let mut score = 1;
-            if Some(a.pid) == fg {
-                score += 2;
+            // RTSS lists everything that draws with the GPU, so this still has to look like a game.
+            let hwnd = win::main_window(a.pid);
+            let full = hwnd.is_some_and(win::covers_monitor);
+            let front = Some(a.pid) == fg;
+            if !looks_like_game(&path, hwnd, full, front) {
+                continue;
             }
-            if win::main_window(a.pid).is_some_and(win::covers_monitor) {
-                score += 1;
-            }
+            let score = 1 + front as i32 * 2 + full as i32;
             if best.is_none_or(|(s, _)| score > s) {
                 best = Some((score, a.pid));
             }
@@ -108,10 +110,60 @@ pub fn detect(rtss: Option<&[RtssApp]>) -> Option<u32> {
         return None;
     }
     let hwnd = win::main_window(pid)?;
-    // Fullscreen, or maximized windowed (taskbar visible) unless it is a Chromium/CEF app,
-    // since many of those load Direct3D and are often maximized.
-    let big = win::covers_monitor(hwnd) || (win::fills_work_area(hwnd) && !browser_shell(&path));
-    (big && (uses_3d(&path) || java_game(&path, hwnd))).then_some(pid)
+    // Fullscreen, or maximized windowed (taskbar visible).
+    let full = win::covers_monitor(hwnd);
+    let big = full || win::fills_work_area(hwnd);
+    (big && looks_like_game(&path, Some(hwnd), full, true) && (uses_3d(&path) || java_game(&path, hwnd))).then_some(pid)
+}
+
+fn looks_like_game(exe: &std::path::Path, hwnd: Option<windows_sys::Win32::Foundation::HWND>, full: bool, front: bool) -> bool {
+    let kind = if in_game_library(exe) {
+        Kind::Library
+    } else if app_toolkit(exe) {
+        Kind::DesktopApp
+    } else if browser_shell(exe) {
+        Kind::Browser
+    } else {
+        Kind::Unknown
+    };
+    // Reading the exe's imports is the slow part, so only when it decides something.
+    judge(kind, full, front, || uses_3d(exe) || hwnd.is_some_and(|h| java_game(exe, h)))
+}
+
+/// What an exe's folder says about it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    /// Installed by a game store.
+    Library,
+    /// Made with a toolkit for ordinary apps.
+    DesktopApp,
+    /// Chromium inside, as in Electron apps, though a few games are made that way too.
+    Browser,
+    Unknown,
+}
+
+/// A window drawn with the GPU is a game if a store put it there, or if it fills the screen, or
+/// if it is the 3D window in front. Many ordinary apps draw with the GPU as well.
+fn judge(kind: Kind, full: bool, front: bool, uses_3d: impl FnOnce() -> bool) -> bool {
+    match kind {
+        Kind::Library => true,
+        Kind::DesktopApp => false,
+        Kind::Browser => full,
+        Kind::Unknown => full || (front && uses_3d()),
+    }
+}
+
+fn in_game_library(exe: &std::path::Path) -> bool {
+    let p = exe.to_string_lossy().to_lowercase();
+    [r"\steamapps\common\", r"\epic games\", r"\xboxgames\", r"\gog galaxy\games\", r"\gog games\", r"\ea games\", r"\ubisoft game launcher\games\", r"\riot games\"]
+        .iter()
+        .any(|d| p.contains(d))
+}
+
+/// Flutter and WinUI apps, such as Quick Share, draw with Direct3D but aren't games.
+fn app_toolkit(exe: &std::path::Path) -> bool {
+    let Some(dir) = exe.parent() else { return false };
+    ["flutter_windows.dll", "Microsoft.UI.Xaml.dll", "Microsoft.WindowsAppRuntime.dll"].iter().any(|f| dir.join(f).is_file())
 }
 
 /// Electron, CEF and Chromium apps ship these next to their exe.
@@ -354,4 +406,26 @@ fn unity_api(exe: &std::path::Path) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_apps_are_not_games() {
+        let on = || true;
+        assert!(!judge(Kind::DesktopApp, true, true, on)); // Quick Share, even maximised
+        assert!(!judge(Kind::Browser, false, true, on)); // an Electron app in front
+        assert!(judge(Kind::Browser, true, false, on));
+        assert!(!judge(Kind::Unknown, false, false, on)); // some app in the background
+        assert!(!judge(Kind::Unknown, false, true, || false));
+        assert!(judge(Kind::Unknown, false, true, on)); // a windowed game
+        assert!(judge(Kind::Unknown, true, false, || false)); // protected exes hide their imports
+        assert!(judge(Kind::Library, false, false, || false));
+        let p = std::path::Path::new;
+        assert!(in_game_library(p(r"D:\SteamLibrary\steamapps\common\Need for Speed Heat\NeedForSpeedHeat.exe")));
+        assert!(!in_game_library(p(r"C:\Program Files\Google\NearbyShare\nearby_share.exe")));
+        assert!(is_excluded(p(r"C:\Program Files\Google\NearbyShare\nearby_share.exe")));
+    }
 }
