@@ -1240,7 +1240,8 @@ impl App {
             rows.push((format!("Chassis · ACPI {name}"), Some(*t), C_ACPI, 80.0, 92.0));
         }
         let lhm = self.lhm.lock().unwrap().clone();
-        for (name, t) in &lhm.all {
+        let gpu_row = format!("GPU Core · {}", g.name);
+        for (name, t) in lhm.all.iter().filter(|r| !g.ok || r.0 != gpu_row) {
             rows.push((name.clone(), Some(*t), C_MEM, 80.0, 95.0));
         }
         for (name, t) in self.ab_temps.iter().filter(|_| !lhm.running) {
@@ -1272,7 +1273,10 @@ impl App {
             if self.cpu_sensor().is_some() {
                 series.push((&self.h.cpu_temp.0, C_CPU));
             }
-            series.push((&self.h.acpi_temp.0, C_ACPI));
+            // Not read while LibreHardwareMonitor supplies the CPU's own temperature.
+            if self.acpi_temp().is_some() {
+                series.push((&self.h.acpi_temp.0, C_ACPI));
+            }
             for (i, (s, c)) in series.iter().enumerate() {
                 graph(p, gr, s, 105.0, *c, HISTORY, i == 0);
             }

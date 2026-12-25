@@ -673,18 +673,126 @@ pub fn afterburner_temps(entries: &[MahmEntry]) -> Vec<(String, f32)> {
         .collect()
 }
 
-// ---------------------------------------------------------------- LibreHardwareMonitor (WMI)
+// ---------------------------------------------------------------- LibreHardwareMonitor
 
 #[derive(Clone, Default)]
 pub struct LhmTemps {
     pub running: bool,
     pub cpu: Option<f32>,
-    /// (label, °C) for every temperature sensor LHM publishes.
+    /// (label, °C) for every other temperature sensor LHM publishes.
     pub all: Vec<(String, f32)>,
 }
 
-/// Reads LHM's WMI namespace (root\LibreHardwareMonitor) every 2 s. LHM must be running, and
-/// running as administrator for CPU sensors. Reconnects on its own if LHM starts later.
+/// The CPU's own sensor, best name first.
+fn cpu_sensor_rank(name: &str) -> usize {
+    ["Core (Tctl/Tdie)", "Tctl/Tdie", "Package", "CPU Package", "Tctl", "Core (Tdie)", "Tdie"].iter().position(|n| *n == name).unwrap_or(99)
+}
+
+/// `(sensor name, hardware name, sensor id, °C)` rows into what the app shows.
+fn lhm_temps(rows: impl Iterator<Item = (String, String, String, f32)>) -> LhmTemps {
+    let mut t = LhmTemps { running: true, ..Default::default() };
+    let mut pick: Option<(usize, f32, usize)> = None;
+    for (name, hw, id, v) in rows.filter(|r| r.3 > 1.0 && r.3 < 130.0) {
+        // Drives list their limits among the readings.
+        if matches!(name.as_str(), "Warning Temperature" | "Critical Temperature") {
+            continue;
+        }
+        if id.contains("cpu") {
+            let rank = cpu_sensor_rank(&name);
+            if pick.is_none_or(|(r0, v0, _)| rank < r0 || (rank == r0 && v > v0)) {
+                pick = Some((rank, v, t.all.len()));
+            }
+        }
+        t.all.push((format!("{name} · {hw}"), v));
+    }
+    if let Some((_, v, at)) = pick {
+        t.cpu = Some(v);
+        t.all.remove(at);
+    }
+    t
+}
+
+/// LHM's web page on this PC ("Options > Remote Web Server > Run", on port 8085).
+const LHM_PAGE: std::net::SocketAddr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8085);
+
+fn read_lhm_page() -> Option<LhmTemps> {
+    use std::io::{Read, Write};
+    let mut c = std::net::TcpStream::connect_timeout(&LHM_PAGE, Duration::from_millis(500)).ok()?;
+    c.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    // HTTP/1.0, so the answer comes in one piece rather than in chunks.
+    c.write_all(b"GET /data.json HTTP/1.0\r\nHost: localhost:8085\r\nAccept-Encoding: identity\r\n\r\n").ok()?;
+    let mut answer = Vec::new();
+    c.take(4 << 20).read_to_end(&mut answer).ok()?;
+    let answer = String::from_utf8_lossy(&answer);
+    let (head, body) = answer.split_once("\r\n\r\n")?;
+    // Another program could be using the port.
+    (head.split(' ').nth(1) == Some("200") && body.contains("\"HardwareId\"")).then(|| parse_lhm_page(body))
+}
+
+/// The page is a tree of objects whose fields always come in the same order: a name in `Text`,
+/// then `HardwareId`, or `SensorId`, `Type` and `RawValue`. So the text fields in order are enough.
+fn parse_lhm_page(json: &str) -> LhmTemps {
+    let (mut text, mut hw, mut id, mut kind) = (String::new(), String::new(), String::new(), String::new());
+    let mut rows = Vec::new();
+    for (key, value) in json_text_fields(json) {
+        match key.as_str() {
+            "Text" => text = value,
+            "HardwareId" => hw = text.clone(),
+            "SensorId" => id = value,
+            "Type" => kind = value,
+            // Always Celsius, with the decimal sign of the PC's language: "53,5 °C".
+            "RawValue" if kind == "Temperature" => {
+                let n: String = value.chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-')).collect();
+                if let Ok(v) = n.replace(',', ".").parse() {
+                    rows.push((text.clone(), hw.clone(), id.clone(), v));
+                }
+            }
+            _ => {}
+        }
+    }
+    lhm_temps(rows.into_iter())
+}
+
+/// Every `"key": "value"` pair in the order it appears.
+fn json_text_fields(json: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut key: Option<String> = None;
+    let mut after_colon = false;
+    let mut it = json.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => {
+                let mut s = String::new();
+                while let Some(c) = it.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => match it.next() {
+                            Some('u') => {
+                                let hex: String = it.by_ref().take(4).collect();
+                                s.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).unwrap_or('?'));
+                            }
+                            Some(e) => s.push(e),
+                            None => break,
+                        },
+                        c => s.push(c),
+                    }
+                }
+                match key.take() {
+                    Some(k) if after_colon => out.push((k, s)),
+                    _ => key = Some(s),
+                }
+                after_colon = false;
+            }
+            ':' => after_colon = true,
+            c if c.is_whitespace() => {}
+            _ => (key, after_colon) = (None, false),
+        }
+    }
+    out
+}
+
+/// Reads LibreHardwareMonitor every 2 s: its web page, or WMI, which versions up to 0.9.4 had.
+/// It must run as administrator for CPU sensors. Reconnects on its own if it starts later.
 pub fn spawn_lhm_poller() -> Arc<Mutex<LhmTemps>> {
     use std::collections::HashMap;
     use wmi::{Variant, WMIConnection};
@@ -702,6 +810,10 @@ pub fn spawn_lhm_poller() -> Arc<Mutex<LhmTemps>> {
             _ => None,
         };
         loop {
+            while let Some(t) = read_lhm_page() {
+                *out.lock().unwrap() = t;
+                std::thread::sleep(Duration::from_secs(2));
+            }
             let Ok(con) = WMIConnection::with_namespace_path(r"root\LibreHardwareMonitor") else {
                 *out.lock().unwrap() = LhmTemps::default();
                 std::thread::sleep(Duration::from_secs(10));
@@ -721,26 +833,11 @@ pub fn spawn_lhm_poller() -> Arc<Mutex<LhmTemps>> {
                 ) else {
                     break; // LHM went away; reconnect
                 };
-                let mut t = LhmTemps { running: true, ..Default::default() };
-                let mut cpu_pick: Option<(usize, f32)> = None;
-                for r in &rows {
-                    let Some(v) = f(r, "Value").filter(|v| *v > 1.0 && *v < 130.0) else { continue };
-                    let name = s(r, "Name");
+                *out.lock().unwrap() = lhm_temps(rows.iter().filter_map(|r| {
                     let parent = s(r, "Parent");
                     let hw = hw_names.get(&parent).cloned().unwrap_or_else(|| parent.trim_start_matches('/').to_string());
-                    if parent.contains("cpu") {
-                        let rank = ["Core (Tctl/Tdie)", "Tctl/Tdie", "Package", "CPU Package", "Tctl", "Core (Tdie)", "Tdie"]
-                            .iter()
-                            .position(|n| *n == name)
-                            .unwrap_or(99);
-                        if cpu_pick.is_none_or(|(r0, v0)| rank < r0 || (rank == r0 && v > v0)) {
-                            cpu_pick = Some((rank, v));
-                        }
-                    }
-                    t.all.push((format!("{name} · {hw}"), v));
-                }
-                t.cpu = cpu_pick.map(|c| c.1);
-                *out.lock().unwrap() = t;
+                    Some((s(r, "Name"), hw, parent, f(r, "Value")?))
+                }));
                 std::thread::sleep(Duration::from_secs(2));
             }
             *out.lock().unwrap() = LhmTemps::default();
@@ -753,6 +850,25 @@ pub fn spawn_lhm_poller() -> Arc<Mutex<LhmTemps>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_temperatures_from_the_lhm_page() {
+        let page = r#"{"id":0,"Text":"Sensor","Value":"Value","Children":[{"id":1,"Text":"PC","ImageURL":"a","Children":[
+            {"id":2,"Text":"AMD \"Ryzen\" 9","Value":"","HardwareId":"/amdcpu/0","Children":[{"id":3,"Text":"Temperatures","Children":[
+              {"id":4,"Text":"CCD1 (Tdie)","Value":"150 F","SensorId":"/amdcpu/0/temperature/3","Type":"Temperature","RawMin":"40.0 \u00B0C","RawValue":"66.0 \u00B0C","Children":[]},
+              {"id":5,"Text":"Core (Tctl/Tdie)","Value":"127 F","SensorId":"/amdcpu/0/temperature/2","Type":"Temperature","RawValue":"53,5 \u00B0C","Children":[]},
+              {"id":6,"Text":"Core Max","SensorId":"/amdcpu/0/load/1","Type":"Load","RawValue":"99.0 %","Children":[]}]}]},
+            {"id":7,"Text":"SSD","HardwareId":"/nvme/0","Children":[
+              {"id":8,"Text":"Composite","SensorId":"/nvme/0/temperature/0","Type":"Temperature","RawValue":"41.0 \u00B0C","Children":[]},
+              {"id":10,"Text":"Warning Temperature","SensorId":"/nvme/0/temperature/10","Type":"Temperature","RawValue":"83.0 \u00B0C","Children":[]},
+              {"id":9,"Text":"Broken","SensorId":"/nvme/0/temperature/1","Type":"Temperature","RawValue":" \u00B0C","Children":[]}]}]}]}"#;
+        let t = parse_lhm_page(page);
+        assert_eq!(t.cpu, Some(53.5)); // the CPU's main sensor, not the hottest one
+        let all: Vec<(&str, f32)> = t.all.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        assert_eq!(all, [("CCD1 (Tdie) · AMD \"Ryzen\" 9", 66.0), ("Composite · SSD", 41.0)]);
+        // Anything else on that port.
+        assert!(parse_lhm_page("<html>\"Text\": nothing").cpu.is_none());
+    }
 
     fn frames(pattern: &[(f32, f32)], repeats: usize) -> VecDeque<Frame> {
         let now = Instant::now();

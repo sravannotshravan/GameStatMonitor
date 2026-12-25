@@ -60,7 +60,18 @@ The GPU tile shows which card is working, here an RTX 4060 and then a Radeon 890
 - Windows 10 or 11. Developed and tested on Windows 11 with an NVIDIA GPU. NVIDIA cards show every GPU stat. On AMD and Intel GPUs you get the game's load and memory use; temperature, power and clock aren't supported yet.
 - **For FPS:** [PresentMon](https://github.com/GameTechDev/PresentMon). The app finds the copy installed by AMD Software, Intel PresentMon or NVIDIA FrameView. Otherwise, put the console version next to `GameStatMonitor.exe` and name it `PresentMon.exe`. If Windows refuses access, add your account to the "Performance Log Users" group and sign in again.
 - **For recording:** [FFmpeg](https://ffmpeg.org/) (`winget install Gyan.FFmpeg`).
-- **For the real CPU temperature (optional):** [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) or MSI Afterburner, running in the background.
+- **For the real CPU temperature (optional):** [LibreHardwareMonitor](#cpu-temperature) or MSI Afterburner, running in the background.
+
+### CPU temperature
+
+Windows doesn't give the CPU's own temperature, so the app reads it from [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor):
+
+1. Install it with `winget install LibreHardwareMonitor.LibreHardwareMonitor`. This also installs PawnIO, the driver it reads the sensor with.
+2. Open it. It asks for admin rights, which the sensor needs.
+3. Turn on **Options > Remote Web Server > Run**. The app reads that page on your own PC, on port 8085.
+4. To have it every time, also turn on **Run On Windows Startup**, **Start Minimized** and **Minimize To Tray**.
+
+The page has no password and can also set fan speeds where the hardware allows it. If Windows asks about network access for it, choose **Cancel**: the app doesn't need it. We don't know how each anti-cheat treats PawnIO, so close LibreHardwareMonitor if a game complains.
 
 ## Getting started
 
@@ -122,7 +133,7 @@ This doesn't get around anti-cheat. RTSS loads into the game, and each anti-chea
 | --- | --- |
 | No FPS | Install PresentMon and check the "Performance Log Users" group (see [Requirements](#requirements)) |
 | "FPS capture blocked" | The game's anti-cheat is blocking it (see [Games with anti-cheat](#games-with-anti-cheat)) |
-| CPU temperature says "Chassis zone" | Start LibreHardwareMonitor or MSI Afterburner. Windows alone doesn't give the CPU's own temperature |
+| CPU temperature says "Chassis zone" | [Set up LibreHardwareMonitor](#cpu-temperature), including its web server, or start MSI Afterburner |
 | The overlay doesn't appear | Use borderless or windowed mode, press Ctrl+Shift+F9, and check that the game doesn't use kernel anti-cheat |
 | The dashboard doesn't open | It needs a second screen. Choose the automatic view to get the overlay when there isn't one |
 
