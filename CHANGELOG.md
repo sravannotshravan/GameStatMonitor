@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.4
+
+**The real CPU temperature works with current LibreHardwareMonitor versions.** Since 0.9.5 it shares its readings in a different way, so the app kept showing "Chassis zone" instead. Turn on **Options > Remote Web Server > Run** in LibreHardwareMonitor, and the app reads it from there. The [README](https://github.com/sravannotshravan/GameStatMonitor#cpu-temperature) has the steps. Versions up to 0.9.4 still work as before.
+
+In the Temperatures pane:
+
+- The CPU and GPU are no longer listed twice while LibreHardwareMonitor runs.
+- A drive's warning and critical limits aren't shown as temperatures.
+- The chassis line no longer drops to zero when it isn't being read.
+
+Install this version over the one you have. Your settings and layout are kept.
+
 ## 0.1.3
 
 Fixes:
